@@ -1,0 +1,37 @@
+@font-face {
+  font-family: 'Noto Sans Ethiopic';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: local('Noto Sans Ethiopic'), local('Nyala'), local('Abyssinica SIL'), local('Ebrima'), url('/fonts/ebrima.ttf') format('truetype');
+  unicode-range: U+1200-137F, U+1380-139F, U+2D80-2DDF, U+AB00-AB2F;
+}
+
+@font-face {
+  font-family: 'Noto Sans Ethiopic';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: local('Noto Sans Ethiopic Bold'), local('Ebrima Bold'), local('Nyala'), url('/fonts/ebrimabd.ttf') format('truetype');
+  unicode-range: U+1200-137F, U+1380-139F, U+2D80-2DDF, U+AB00-AB2F;
+}
+
+:root {
+  --font-ethiopic-stack: 'Noto Sans Ethiopic', 'Nyala', 'Ebrima', 'Abyssinica SIL', Inter, ui-sans-serif, system-ui, -apple-system, sans-serif;
+}
+
+html,
+body,
+input,
+select,
+textarea,
+button {
+  font-family: var(--font-ethiopic-stack);
+}
+
+@media print {
+  html,
+  body {
+    font-family: var(--font-ethiopic-stack) !important;
+  }
+}

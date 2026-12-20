@@ -1,0 +1,15 @@
+{
+  "name": "amhsms-director-portal",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Aykel Mesenado High School Management System (AMHSMS) - School Head / Director Portal",
+  "scripts": {
+    "install:all": "npm --prefix backend install && npm --prefix frontend install",
+    "dev:backend": "npm --prefix backend run dev",
+    "dev:frontend": "npm --prefix frontend run dev",
+    "build": "npm --prefix backend run build && npm --prefix frontend run build",
+    "test:backend": "npm --prefix backend test",
+    "test:frontend": "npm --prefix frontend test",
+    "test": "npm --prefix backend test && npm --prefix frontend test"
+  }
+}
