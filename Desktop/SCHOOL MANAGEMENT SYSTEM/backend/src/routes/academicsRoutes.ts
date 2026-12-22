@@ -5,6 +5,7 @@ import QRCode from 'qrcode';
 import { type DbClient } from '../db/connection.js';
 import { createAuthMiddleware, getClientMeta } from '../middleware/authMiddleware.js';
 import { appendAuditLog } from '../services/auditService.js';
+import { sendNotification } from '../services/notificationService.js';
 import {
   canAccessStudentRecord,
   canTeacherManageClass,
@@ -34,6 +35,8 @@ const createTimetableSlotSchema = z.object({
 const batchAttendanceSchema = z.object({
   sectionId: z.string().uuid(),
   attendanceDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  session: z.enum(['MORNING', 'AFTERNOON', 'Morning', 'Afternoon']).optional().default('MORNING'),
+  submissionStatus: z.enum(['DRAFT', 'SUBMITTED']).optional().default('SUBMITTED'),
   clientSyncId: z.string().trim().max(80).optional(),
   entries: z
     .array(
@@ -46,6 +49,24 @@ const batchAttendanceSchema = z.object({
     .min(1)
     .max(100),
 });
+
+function normalizeAttSession(raw: unknown): 'MORNING' | 'AFTERNOON' {
+  return String(raw ?? 'MORNING').trim().toUpperCase() === 'AFTERNOON' ? 'AFTERNOON' : 'MORNING';
+}
+
+function getIsoWeekRange(dateStr: string): { weekStart: string; weekEnd: string } {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const dt = new Date(Date.UTC(y!, m! - 1, d!));
+  const isoDay = dt.getUTCDay() === 0 ? 7 : dt.getUTCDay(); // Mon=1 .. Sun=7
+  const mon = new Date(dt);
+  mon.setUTCDate(dt.getUTCDate() - (isoDay - 1));
+  const sun = new Date(mon);
+  sun.setUTCDate(mon.getUTCDate() + 6);
+  return {
+    weekStart: mon.toISOString().slice(0, 10),
+    weekEnd: sun.toISOString().slice(0, 10),
+  };
+}
 
 const createAssessmentSchema = z.object({
   sectionId: z.string().uuid(),
@@ -300,6 +321,472 @@ export function createAcademicsRouter(dbProvider: () => Promise<DbClient>) {
   });
 
   // ----------------- 2. DAILY CLASS ATTENDANCE REGISTER -----------------
+  async function getTeacherSectionScopeIds(
+    db: DbClient,
+    schoolId: string,
+    userId: string,
+    roleCode: string,
+    fallbackSectionId: string
+  ): Promise<string[]> {
+    if (roleCode !== 'TEACHER') return [fallbackSectionId];
+    const teacher = await resolveTeacherProfile(db, schoolId, userId);
+    if (!teacher) return [fallbackSectionId];
+    const secRows = await db.query<{ section_id: string }>(
+      `SELECT DISTINCT section_id FROM (
+         SELECT section_id FROM teacher_subject_assignments WHERE school_id = $1 AND teacher_id = $2
+         UNION
+         SELECT id AS section_id FROM sections WHERE school_id = $1 AND homeroom_teacher_id = $2
+       ) t`,
+      [schoolId, teacher.id]
+    );
+    const ids = secRows.rows.map((r) => r.section_id);
+    if (!ids.includes(fallbackSectionId)) ids.push(fallbackSectionId);
+    return ids;
+  }
+
+  async function buildAttendanceReportPayload(
+    db: DbClient,
+    schoolId: string,
+    userId: string,
+    roleCode: string,
+    sectionId: string,
+    dateStr: string,
+    session: 'MORNING' | 'AFTERNOON',
+    period: 'daily' | 'weekly' | 'monthly' | 'yearly'
+  ) {
+    const { weekStart, weekEnd } = getIsoWeekRange(dateStr);
+    const secMetaRes = await db.query<{
+      id: string;
+      name: string;
+      grade_name: string;
+      enrolled_count: number;
+    }>(
+      `SELECT sec.id, sec.name, g.name AS grade_name,
+              (SELECT COUNT(*)::int FROM students s
+               WHERE s.school_id = $1 AND s.section_id = sec.id
+                 AND s.enrollment_status IN ('ENROLLED', 'NEW_ADMISSION', 'TRANSFERRED_IN')) AS enrolled_count
+       FROM sections sec
+       JOIN grades g ON g.id = sec.grade_id
+       WHERE sec.school_id = $1 AND sec.id = $2`,
+      [schoolId, sectionId]
+    );
+    const secMeta = secMetaRes.rows[0];
+    const sectionTotal = secMeta?.enrolled_count ?? 0;
+
+    let reportRows: Array<{
+      label: string;
+      sublabel: string;
+      total: number;
+      present: number;
+      absent: number;
+      late: number;
+      excused: number;
+      rate: number;
+      submissionStatus: string;
+    }> = [];
+
+    if (period === 'daily') {
+      const dailyRes = await db.query<{
+        attendance_date: string;
+        total: string;
+        present: string;
+        absent: string;
+        late: string;
+        excused: string;
+        submission_status: string;
+      }>(
+        `SELECT attendance_date::text,
+                COUNT(*)::text AS total,
+                COUNT(*) FILTER (WHERE status = 'PRESENT')::text AS present,
+                COUNT(*) FILTER (WHERE status = 'ABSENT')::text AS absent,
+                COUNT(*) FILTER (WHERE status = 'LATE')::text AS late,
+                COUNT(*) FILTER (WHERE status = 'EXCUSED')::text AS excused,
+                MAX(submission_status) AS submission_status
+         FROM student_attendance_records
+         WHERE school_id = $1 AND section_id = $2 AND session = $3
+         GROUP BY attendance_date
+         ORDER BY (attendance_date = $4::date) DESC, attendance_date DESC
+         LIMIT 7`,
+        [schoolId, sectionId, session, dateStr]
+      );
+      reportRows = dailyRes.rows.map((r) => {
+        const present = Number(r.present);
+        const total = Number(r.total);
+        return {
+          label: r.attendance_date,
+          sublabel: session === 'AFTERNOON' ? 'Afternoon' : 'Morning',
+          total,
+          present,
+          absent: Number(r.absent),
+          late: Number(r.late),
+          excused: Number(r.excused),
+          rate: total > 0 ? Math.round((100 * present) / total) : 0,
+          submissionStatus: r.submission_status,
+        };
+      });
+      if (!reportRows.some((r) => r.label === dateStr)) {
+        reportRows.unshift({
+          label: dateStr,
+          sublabel: session === 'AFTERNOON' ? 'Afternoon' : 'Morning',
+          total: sectionTotal,
+          present: 0,
+          absent: 0,
+          late: 0,
+          excused: 0,
+          rate: 0,
+          submissionStatus: 'NOT_MARKED',
+        });
+      }
+    } else if (period === 'weekly') {
+      const weeklyRes = await db.query<{
+        wk_start: string;
+        wk_end: string;
+        total: string;
+        present: string;
+        absent: string;
+        late: string;
+        excused: string;
+      }>(
+        `SELECT date_trunc('week', attendance_date)::date::text AS wk_start,
+                (date_trunc('week', attendance_date)::date + 6)::text AS wk_end,
+                COUNT(*)::text AS total,
+                COUNT(*) FILTER (WHERE status = 'PRESENT')::text AS present,
+                COUNT(*) FILTER (WHERE status = 'ABSENT')::text AS absent,
+                COUNT(*) FILTER (WHERE status = 'LATE')::text AS late,
+                COUNT(*) FILTER (WHERE status = 'EXCUSED')::text AS excused
+         FROM student_attendance_records
+         WHERE school_id = $1 AND section_id = $2
+         GROUP BY date_trunc('week', attendance_date)
+         ORDER BY date_trunc('week', attendance_date) DESC
+         LIMIT 6`,
+        [schoolId, sectionId]
+      );
+      reportRows = weeklyRes.rows.map((r) => {
+        const present = Number(r.present);
+        const total = Number(r.total);
+        return {
+          label: `${r.wk_start} to ${r.wk_end}`,
+          sublabel: 'Weekly Sessions',
+          total,
+          present,
+          absent: Number(r.absent),
+          late: Number(r.late),
+          excused: Number(r.excused),
+          rate: total > 0 ? Math.round((100 * present) / total) : 0,
+          submissionStatus: 'SUBMITTED',
+        };
+      });
+    } else if (period === 'monthly') {
+      const monthlyRes = await db.query<{
+        month_key: string;
+        total: string;
+        present: string;
+        absent: string;
+        late: string;
+        excused: string;
+      }>(
+        `SELECT to_char(attendance_date, 'YYYY-MM') AS month_key,
+                COUNT(*)::text AS total,
+                COUNT(*) FILTER (WHERE status = 'PRESENT')::text AS present,
+                COUNT(*) FILTER (WHERE status = 'ABSENT')::text AS absent,
+                COUNT(*) FILTER (WHERE status = 'LATE')::text AS late,
+                COUNT(*) FILTER (WHERE status = 'EXCUSED')::text AS excused
+         FROM student_attendance_records
+         WHERE school_id = $1 AND section_id = $2
+         GROUP BY to_char(attendance_date, 'YYYY-MM')
+         ORDER BY month_key DESC
+         LIMIT 6`,
+        [schoolId, sectionId]
+      );
+      reportRows = monthlyRes.rows.map((r) => {
+        const present = Number(r.present);
+        const total = Number(r.total);
+        return {
+          label: r.month_key,
+          sublabel: 'Monthly Aggregate',
+          total,
+          present,
+          absent: Number(r.absent),
+          late: Number(r.late),
+          excused: Number(r.excused),
+          rate: total > 0 ? Math.round((100 * present) / total) : 0,
+          submissionStatus: 'SUBMITTED',
+        };
+      });
+    } else {
+      const yearlyRes = await db.query<{
+        yr: string;
+        total: string;
+        present: string;
+        absent: string;
+        late: string;
+        excused: string;
+      }>(
+        `SELECT to_char(attendance_date, 'YYYY') AS yr,
+                COUNT(*)::text AS total,
+                COUNT(*) FILTER (WHERE status = 'PRESENT')::text AS present,
+                COUNT(*) FILTER (WHERE status = 'ABSENT')::text AS absent,
+                COUNT(*) FILTER (WHERE status = 'LATE')::text AS late,
+                COUNT(*) FILTER (WHERE status = 'EXCUSED')::text AS excused
+         FROM student_attendance_records
+         WHERE school_id = $1 AND section_id = $2
+         GROUP BY to_char(attendance_date, 'YYYY')
+         ORDER BY yr DESC
+         LIMIT 4`,
+        [schoolId, sectionId]
+      );
+      reportRows = yearlyRes.rows.map((r) => {
+        const present = Number(r.present);
+        const total = Number(r.total);
+        return {
+          label: `${r.yr} Academic Year`,
+          sublabel: 'Annual Summary',
+          total,
+          present,
+          absent: Number(r.absent),
+          late: Number(r.late),
+          excused: Number(r.excused),
+          rate: total > 0 ? Math.round((100 * present) / total) : 0,
+          submissionStatus: 'SUBMITTED',
+        };
+      });
+    }
+
+    const scopeSectionIds = await getTeacherSectionScopeIds(db, schoolId, userId, roleCode, sectionId);
+    const scopeSet = new Set(scopeSectionIds);
+
+    const [sectionsInfoRes, classWiseCountsRes, weeklySummaryRes, auditRowsRes, historyRes] = await Promise.all([
+      db.query<{ id: string; name: string; grade_name: string; enrolled_count: number }>(
+        `SELECT sec.id, sec.name, g.name AS grade_name,
+                (SELECT COUNT(*)::int FROM students s
+                 WHERE s.school_id = $1 AND s.section_id = sec.id
+                   AND s.enrollment_status IN ('ENROLLED', 'NEW_ADMISSION', 'TRANSFERRED_IN')) AS enrolled_count
+         FROM sections sec
+         JOIN grades g ON g.id = sec.grade_id
+         WHERE sec.school_id = $1
+         ORDER BY g.level, sec.name`,
+        [schoolId]
+      ),
+      db.query<{
+        section_id: string;
+        total: string;
+        present: string;
+        absent: string;
+        late: string;
+        excused: string;
+      }>(
+        `SELECT section_id,
+                COUNT(*)::text AS total,
+                COUNT(*) FILTER (WHERE status = 'PRESENT')::text AS present,
+                COUNT(*) FILTER (WHERE status = 'ABSENT')::text AS absent,
+                COUNT(*) FILTER (WHERE status = 'LATE')::text AS late,
+                COUNT(*) FILTER (WHERE status = 'EXCUSED')::text AS excused
+         FROM student_attendance_records
+         WHERE school_id = $1 AND attendance_date = $2::date AND session = $3
+         GROUP BY section_id`,
+        [schoolId, dateStr, session]
+      ),
+      db.query<{
+        section_id: string;
+        total: string;
+        present: string;
+        absent: string;
+        late: string;
+        excused: string;
+      }>(
+        `SELECT section_id,
+                COUNT(*)::text AS total,
+                COUNT(*) FILTER (WHERE status = 'PRESENT')::text AS present,
+                COUNT(*) FILTER (WHERE status = 'ABSENT')::text AS absent,
+                COUNT(*) FILTER (WHERE status = 'LATE')::text AS late,
+                COUNT(*) FILTER (WHERE status = 'EXCUSED')::text AS excused
+         FROM student_attendance_records
+         WHERE school_id = $1
+           AND attendance_date >= $2::date
+           AND attendance_date <= $3::date
+         GROUP BY section_id`,
+        [schoolId, weekStart, weekEnd]
+      ),
+      db.query<{
+        id: string;
+        action: string;
+        actor_id: string | null;
+        actor_username: string | null;
+        resource_id: string | null;
+        metadata: Record<string, unknown> | null;
+        created_at: string;
+      }>(
+        `SELECT id, action, actor_id, actor_username, resource_id, metadata, created_at::text
+         FROM audit_logs
+         WHERE school_id = $1
+           AND action IN (
+             'ATTENDANCE_REGISTER_SUBMITTED',
+             'ATTENDANCE_DRAFT_SAVED',
+             'ATTENDANCE_50PCT_ALERT_TRIGGERED',
+             'ATTENDANCE_REPORT_VIEWED',
+             'ATTENDANCE_REPORT_EXPORTED'
+           )
+         ORDER BY seq_num DESC
+         LIMIT 30`,
+        [schoolId]
+      ),
+      db.query<{
+        attendance_date: string;
+        ethiopian_date: string;
+        session: string;
+        submission_status: string;
+        total: string;
+        present: string;
+        absent: string;
+        late: string;
+        excused: string;
+        conflicts: string;
+        recorded_at: string;
+      }>(
+        `SELECT attendance_date::text,
+                MAX(ethiopian_date) AS ethiopian_date,
+                session,
+                MAX(submission_status) AS submission_status,
+                COUNT(*)::text AS total,
+                COUNT(*) FILTER (WHERE status = 'PRESENT')::text AS present,
+                COUNT(*) FILTER (WHERE status = 'ABSENT')::text AS absent,
+                COUNT(*) FILTER (WHERE status = 'LATE')::text AS late,
+                COUNT(*) FILTER (WHERE status = 'EXCUSED')::text AS excused,
+                COUNT(*) FILTER (WHERE conflict_flagged = true)::text AS conflicts,
+                MAX(recorded_at)::text AS recorded_at
+         FROM student_attendance_records
+         WHERE school_id = $1 AND section_id = $2
+         GROUP BY attendance_date, session
+         ORDER BY attendance_date DESC, session DESC
+         LIMIT 20`,
+        [schoolId, sectionId]
+      ),
+    ]);
+
+    const countBySec = new Map(classWiseCountsRes.rows.map((r) => [r.section_id, r]));
+    const classWiseReports = sectionsInfoRes.rows
+      .filter((s) => scopeSet.has(s.id))
+      .map((s) => {
+        const c = countBySec.get(s.id);
+        const total = Number(c?.total ?? 0);
+        const present = Number(c?.present ?? 0);
+        return {
+          sectionId: s.id,
+          gradeName: s.grade_name,
+          sectionName: s.name,
+          enrolledCount: s.enrolled_count,
+          total,
+          present,
+          absent: Number(c?.absent ?? 0),
+          late: Number(c?.late ?? 0),
+          excused: Number(c?.excused ?? 0),
+          rate: total > 0 ? Math.round((100 * present) / total) : 0,
+        };
+      });
+
+    let sumTotal = 0;
+    let sumPresent = 0;
+    let sumAbsent = 0;
+    let sumLate = 0;
+    let sumExcused = 0;
+    for (const r of weeklySummaryRes.rows) {
+      if (!scopeSet.has(r.section_id)) continue;
+      sumTotal += Number(r.total);
+      sumPresent += Number(r.present);
+      sumAbsent += Number(r.absent);
+      sumLate += Number(r.late);
+      sumExcused += Number(r.excused);
+    }
+
+    const weeklySummary = {
+      weekStart,
+      weekEnd,
+      totalRecords: sumTotal,
+      present: sumPresent,
+      absent: sumAbsent,
+      late: sumLate,
+      excused: sumExcused,
+      attendanceRate: sumTotal > 0 ? Number(((100 * sumPresent) / sumTotal).toFixed(1)) : 0,
+    };
+
+    const sectionNameById = new Map(sectionsInfoRes.rows.map((s) => [s.id, `${s.grade_name} – ${s.name}`]));
+    const recentActivities = auditRowsRes.rows
+      .filter((row) => {
+        const md = row.metadata ?? {};
+        const mdSec = typeof md.sectionId === 'string' ? md.sectionId : '';
+        return (
+          row.actor_id === userId ||
+          (row.resource_id && scopeSet.has(row.resource_id)) ||
+          (mdSec && scopeSet.has(mdSec))
+        );
+      })
+      .slice(0, 8)
+      .map((row) => {
+        const md = row.metadata ?? {};
+        const mdSecId = typeof md.sectionId === 'string' ? md.sectionId : row.resource_id ?? '';
+        const secLabel =
+          typeof md.sectionLabel === 'string'
+            ? md.sectionLabel
+            : sectionNameById.get(mdSecId) ?? (typeof md.sectionName === 'string' ? md.sectionName : 'Class');
+        const sessLabel = typeof md.session === 'string' ? ` (${md.session === 'AFTERNOON' ? 'Afternoon' : 'Morning'})` : '';
+        const actor = typeof md.actorName === 'string' ? md.actorName : row.actor_username ?? 'Teacher';
+        let description = '';
+        if (row.action === 'ATTENDANCE_REGISTER_SUBMITTED') {
+          description = `Attendance submitted (${secLabel}${sessLabel}) by ${actor}`;
+        } else if (row.action === 'ATTENDANCE_DRAFT_SAVED') {
+          description = `Attendance draft saved (${secLabel}${sessLabel}) by ${actor}`;
+        } else if (row.action === 'ATTENDANCE_50PCT_ALERT_TRIGGERED') {
+          const stName = typeof md.studentName === 'string' ? md.studentName : 'Student';
+          description = `50% absence alert generated (${stName})`;
+        } else if (row.action === 'ATTENDANCE_REPORT_VIEWED') {
+          description = `Class report viewed (${secLabel})`;
+        } else if (row.action === 'ATTENDANCE_REPORT_EXPORTED') {
+          description = `Class report exported to PDF (${secLabel})`;
+        } else {
+          description = `${row.action} (${secLabel})`;
+        }
+        return {
+          id: row.id,
+          action: row.action,
+          description,
+          createdAt: row.created_at,
+        };
+      });
+
+    const historyEntries = historyRes.rows.map((h) => {
+      const total = Number(h.total);
+      const present = Number(h.present);
+      return {
+        attendanceDate: h.attendance_date,
+        ethiopianDate: h.ethiopian_date,
+        session: h.session,
+        submissionStatus: h.submission_status,
+        total,
+        present,
+        absent: Number(h.absent),
+        late: Number(h.late),
+        excused: Number(h.excused),
+        rate: total > 0 ? Math.round((100 * present) / total) : 0,
+        conflictsCount: Number(h.conflicts),
+        recordedAt: h.recorded_at,
+      };
+    });
+
+    return {
+      section: secMeta
+        ? { id: secMeta.id, name: secMeta.name, gradeName: secMeta.grade_name, enrolledCount: secMeta.enrolled_count }
+        : null,
+      period,
+      date: dateStr,
+      session,
+      reportRows,
+      classWiseReports,
+      weeklySummary,
+      recentActivities,
+      historyEntries,
+    };
+  }
+
   router.get('/attendance', requirePermission('academics.attendance.mark'), async (req, res, next) => {
     try {
       const sectionId = typeof req.query.sectionId === 'string' ? req.query.sectionId : '';
@@ -307,6 +794,7 @@ export function createAcademicsRouter(dbProvider: () => Promise<DbClient>) {
         typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
           ? req.query.date
           : new Date().toISOString().slice(0, 10);
+      const session = normalizeAttSession(req.query.session);
       if (!sectionId) {
         res.status(400).json({ error: 'sectionId query parameter is required' });
         return;
@@ -318,22 +806,49 @@ export function createAcademicsRouter(dbProvider: () => Promise<DbClient>) {
         return;
       }
 
-      const roster = await db.query(
-        `SELECT s.id AS student_id, s.student_code, s.full_name, s.gender, s.attendance_rate,
-                ar.status AS marked_status, ar.remarks, ar.parent_alert_sent, ar.conflict_flagged
-         FROM students s
-         LEFT JOIN student_attendance_records ar
-           ON ar.student_id = s.id AND ar.attendance_date = $3
-         WHERE s.school_id = $1 AND s.section_id = $2
-           AND s.enrollment_status IN ('ENROLLED', 'NEW_ADMISSION', 'TRANSFERRED_IN')
-         ORDER BY s.full_name ASC`,
-        [req.auth!.schoolId, sectionId, dateStr]
-      );
+      const [secRes, roster] = await Promise.all([
+        db.query<{ name: string; grade_name: string }>(
+          `SELECT sec.name, g.name AS grade_name FROM sections sec JOIN grades g ON g.id = sec.grade_id WHERE sec.id = $1 AND sec.school_id = $2`,
+          [sectionId, req.auth!.schoolId]
+        ),
+        db.query<{
+          student_id: string;
+          student_code: string;
+          full_name: string;
+          gender: string;
+          attendance_rate: string;
+          marked_status: string | null;
+          remarks: string | null;
+          submission_status: string | null;
+          parent_alert_sent: boolean | null;
+          conflict_flagged: boolean | null;
+          recorded_at: string | null;
+        }>(
+          `SELECT s.id AS student_id, s.student_code, s.full_name, s.gender, s.attendance_rate,
+                  ar.status AS marked_status, ar.remarks, ar.submission_status,
+                  ar.parent_alert_sent, ar.conflict_flagged, ar.recorded_at::text
+           FROM students s
+           LEFT JOIN student_attendance_records ar
+             ON ar.student_id = s.id AND ar.attendance_date = $3 AND ar.session = $4
+           WHERE s.school_id = $1 AND s.section_id = $2
+             AND s.enrollment_status IN ('ENROLLED', 'NEW_ADMISSION', 'TRANSFERRED_IN')
+           ORDER BY s.full_name ASC`,
+          [req.auth!.schoolId, sectionId, dateStr, session]
+        ),
+      ]);
+
+      const anySubmitted = roster.rows.some((r) => r.submission_status === 'SUBMITTED');
+      const anyDraft = roster.rows.some((r) => r.submission_status === 'DRAFT');
+      const submissionStatus = anySubmitted ? 'SUBMITTED' : anyDraft ? 'DRAFT' : 'NOT_MARKED';
 
       res.json({
         sectionId,
+        sectionName: secRes.rows[0]?.name ?? '',
+        gradeName: secRes.rows[0]?.grade_name ?? '',
         attendanceDate: dateStr,
         ethiopianDate: gregorianToEthiopian(dateStr).formatted,
+        session,
+        submissionStatus,
         roster: roster.rows,
       });
     } catch (err) {
@@ -351,13 +866,22 @@ export function createAcademicsRouter(dbProvider: () => Promise<DbClient>) {
       const db = await dbProvider();
       const auth = req.auth!;
       const meta = getClientMeta(req);
-      const { sectionId, attendanceDate, entries, clientSyncId } = parsed.data;
+      const { sectionId, attendanceDate, entries, clientSyncId, submissionStatus } = parsed.data;
+      const session = normalizeAttSession(parsed.data.session);
 
       const allowed = await canTeacherManageClass(db, auth, sectionId, null, req);
       if (!allowed) {
         res.status(403).json({ error: 'Not authorized to submit attendance for this section' });
         return;
       }
+
+      const secInfoRes = await db.query<{ name: string; grade_name: string }>(
+        `SELECT sec.name, g.name AS grade_name FROM sections sec JOIN grades g ON g.id = sec.grade_id WHERE sec.id = $1 AND sec.school_id = $2`,
+        [sectionId, auth.schoolId]
+      );
+      const sectionName = secInfoRes.rows[0]?.name ?? sectionId;
+      const gradeName = secInfoRes.rows[0]?.grade_name ?? '';
+      const sectionLabel = gradeName ? `${gradeName} – ${sectionName}` : sectionName;
 
       const ethDate = gregorianToEthiopian(attendanceDate).formatted;
       let absentNotifications = 0;
@@ -373,8 +897,8 @@ export function createAcademicsRouter(dbProvider: () => Promise<DbClient>) {
 
           const existingRec = await tx.query<{ status: string; client_sync_id: string | null; parent_alert_sent: boolean }>(
             `SELECT status, client_sync_id, parent_alert_sent FROM student_attendance_records
-             WHERE student_id = $1 AND attendance_date = $2`,
-            [item.studentId, attendanceDate]
+             WHERE student_id = $1 AND attendance_date = $2 AND session = $3`,
+            [item.studentId, attendanceDate, session]
           );
           const conflictFlag = Boolean(
             existingRec.rows[0] &&
@@ -385,17 +909,22 @@ export function createAcademicsRouter(dbProvider: () => Promise<DbClient>) {
           );
           if (conflictFlag) conflictsDetected++;
 
+          const cleanRemark = item.remarks === undefined ? null : item.remarks.trim();
+          const shouldAlertParent = submissionStatus === 'SUBMITTED' && item.status === 'ABSENT';
+
           await tx.query(
             `INSERT INTO student_attendance_records (
                school_id, student_id, section_id, attendance_date, ethiopian_date,
-               status, remarks, recorded_by, client_sync_id, conflict_flagged, parent_alert_sent
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-             ON CONFLICT (student_id, attendance_date)
+               session, status, submission_status, remarks, recorded_by, client_sync_id, conflict_flagged, parent_alert_sent
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9, ''), $10, $11, $12, $13)
+             ON CONFLICT (student_id, attendance_date, session)
              DO UPDATE SET status = EXCLUDED.status,
-                           remarks = COALESCE(EXCLUDED.remarks, student_attendance_records.remarks),
+                           submission_status = EXCLUDED.submission_status,
+                           remarks = CASE WHEN $9::text IS NULL THEN student_attendance_records.remarks ELSE NULLIF($9::text, '') END,
                            recorded_by = EXCLUDED.recorded_by,
                            client_sync_id = COALESCE(EXCLUDED.client_sync_id, student_attendance_records.client_sync_id),
                            conflict_flagged = student_attendance_records.conflict_flagged OR EXCLUDED.conflict_flagged,
+                           parent_alert_sent = student_attendance_records.parent_alert_sent OR EXCLUDED.parent_alert_sent,
                            recorded_at = NOW()`,
             [
               auth.schoolId,
@@ -403,17 +932,19 @@ export function createAcademicsRouter(dbProvider: () => Promise<DbClient>) {
               sectionId,
               attendanceDate,
               ethDate,
+              session,
               item.status,
-              item.remarks ?? null,
+              submissionStatus,
+              cleanRemark,
               auth.userId,
               clientSyncId ?? null,
               conflictFlag,
-              item.status === 'ABSENT',
+              shouldAlertParent,
             ]
           );
 
-          // Notify linked guardians via direct_messages on new ABSENT mark
-          if (item.status === 'ABSENT' && !existingRec.rows[0]?.parent_alert_sent) {
+          // Notify linked guardians via direct_messages on new SUBMITTED ABSENT mark
+          if (shouldAlertParent && !existingRec.rows[0]?.parent_alert_sent) {
             const guardians = await tx.query<{ guardian_user_id: string }>(
               `SELECT guardian_user_id FROM guardian_student_links WHERE school_id = $1 AND student_id = $2`,
               [auth.schoolId, item.studentId]
@@ -429,81 +960,602 @@ export function createAcademicsRouter(dbProvider: () => Promise<DbClient>) {
                   g.guardian_user_id,
                   item.studentId,
                   `Absence Alert (${ethDate})`,
-                  `${validStudent.rows[0].full_name} was marked ABSENT on ${ethDate} (${attendanceDate}). ${item.remarks ?? ''}`.trim(),
+                  `${validStudent.rows[0].full_name} was marked ABSENT (${session.toLowerCase()}) on ${ethDate} (${attendanceDate}). ${item.remarks ?? ''}`.trim(),
                 ]
               );
               absentNotifications++;
             }
           }
 
-          // Recompute cumulative student attendance rate from recorded days
-          await tx.query(
-            `UPDATE students s
-             SET attendance_rate = COALESCE((
-               SELECT ROUND(
-                 (COUNT(*) FILTER (WHERE ar.status IN ('PRESENT', 'LATE', 'EXCUSED'))::numeric / NULLIF(COUNT(*), 0)) * 100,
-                 2
-               )
-               FROM student_attendance_records ar WHERE ar.student_id = s.id
-             ), s.attendance_rate)
-             WHERE s.id = $1`,
-            [item.studentId]
-          );
+          if (submissionStatus === 'SUBMITTED') {
+            // Recompute cumulative student attendance rate from submitted days
+            await tx.query(
+              `UPDATE students s
+               SET attendance_rate = COALESCE((
+                 SELECT ROUND(
+                   (COUNT(*) FILTER (WHERE ar.status IN ('PRESENT', 'LATE', 'EXCUSED'))::numeric / NULLIF(COUNT(*), 0)) * 100,
+                   2
+                 )
+                 FROM student_attendance_records ar WHERE ar.student_id = s.id AND ar.submission_status = 'SUBMITTED'
+               ), s.attendance_rate)
+               WHERE s.id = $1`,
+              [item.studentId]
+            );
+          }
         }
 
-        // Update daily aggregate snapshot for Executive Dashboard telemetry
-        const agg = await tx.query<{ present: number; total: number }>(
-          `SELECT
-             COUNT(*) FILTER (WHERE status IN ('PRESENT', 'LATE'))::int AS present,
-             COUNT(*)::int AS total
-           FROM student_attendance_records
-           WHERE school_id = $1 AND attendance_date = $2`,
-          [auth.schoolId, attendanceDate]
-        );
-        const presentCnt = agg.rows[0]?.present ?? 0;
-        const totalCnt = Math.max(agg.rows[0]?.total ?? 0, presentCnt);
-        const existingStat = await tx.query<{ id: string }>(
-          `SELECT id FROM attendance_daily_stats WHERE school_id = $1 AND stat_date = $2 AND grade_id IS NULL LIMIT 1`,
-          [auth.schoolId, attendanceDate]
-        );
-        if (existingStat.rows[0]) {
-          await tx.query(
-            `UPDATE attendance_daily_stats SET student_present = $1, student_total = GREATEST(student_total, $2) WHERE id = $3`,
-            [presentCnt, totalCnt, existingStat.rows[0].id]
+        if (submissionStatus === 'SUBMITTED') {
+          // Update daily aggregate snapshot for Executive Dashboard telemetry
+          const agg = await tx.query<{ present: number; total: number }>(
+            `SELECT
+               COUNT(*) FILTER (WHERE status IN ('PRESENT', 'LATE'))::int AS present,
+               COUNT(*)::int AS total
+             FROM student_attendance_records
+             WHERE school_id = $1 AND attendance_date = $2 AND submission_status = 'SUBMITTED'`,
+            [auth.schoolId, attendanceDate]
           );
-        } else {
-          await tx.query(
-            `INSERT INTO attendance_daily_stats (
-               school_id, stat_date, ethiopian_date, grade_id, student_present, student_total,
-               teacher_present, teacher_total, admin_present, admin_total
-             ) VALUES ($1, $2, $3, NULL, $4, $5, 24, 26, 9, 10)`,
-            [auth.schoolId, attendanceDate, ethDate, presentCnt, totalCnt]
+          const presentCnt = agg.rows[0]?.present ?? 0;
+          const totalCnt = Math.max(agg.rows[0]?.total ?? 0, presentCnt);
+          const existingStat = await tx.query<{ id: string }>(
+            `SELECT id FROM attendance_daily_stats WHERE school_id = $1 AND stat_date = $2 AND grade_id IS NULL LIMIT 1`,
+            [auth.schoolId, attendanceDate]
           );
+          if (existingStat.rows[0]) {
+            await tx.query(
+              `UPDATE attendance_daily_stats SET student_present = $1, student_total = GREATEST(student_total, $2) WHERE id = $3`,
+              [presentCnt, totalCnt, existingStat.rows[0].id]
+            );
+          } else {
+            await tx.query(
+              `INSERT INTO attendance_daily_stats (
+                 school_id, stat_date, ethiopian_date, grade_id, student_present, student_total,
+                 teacher_present, teacher_total, admin_present, admin_total
+               ) VALUES ($1, $2, $3, NULL, $4, $5, 24, 26, 9, 10)`,
+              [auth.schoolId, attendanceDate, ethDate, presentCnt, totalCnt]
+            );
+          }
         }
       });
+
+      const triggeredAlerts: Array<{
+        studentId: string;
+        fullName: string;
+        studentCode: string;
+        absentSessions: number;
+        totalSessions: number;
+        absencePct: number;
+      }> = [];
+
+      if (submissionStatus === 'DRAFT') {
+        await appendAuditLog(db, {
+          schoolId: auth.schoolId,
+          actorId: auth.userId,
+          actorUsername: auth.username,
+          actorRole: auth.roleCode,
+          action: 'ATTENDANCE_DRAFT_SAVED',
+          resourceType: 'sections',
+          resourceId: sectionId,
+          outcome: 'SUCCESS',
+          classification: 'INTERNAL',
+          ipAddress: meta.ipAddress,
+          userAgent: meta.userAgent,
+          metadata: {
+            sectionId,
+            sectionName,
+            sectionLabel,
+            actorName: auth.fullName,
+            attendanceDate,
+            session,
+            count: entries.length,
+          },
+        });
+      } else {
+        await appendAuditLog(db, {
+          schoolId: auth.schoolId,
+          actorId: auth.userId,
+          actorUsername: auth.username,
+          actorRole: auth.roleCode,
+          action: 'ATTENDANCE_REGISTER_SUBMITTED',
+          resourceType: 'sections',
+          resourceId: sectionId,
+          outcome: 'SUCCESS',
+          classification: 'INTERNAL',
+          ipAddress: meta.ipAddress,
+          userAgent: meta.userAgent,
+          metadata: {
+            sectionId,
+            sectionName,
+            sectionLabel,
+            actorName: auth.fullName,
+            attendanceDate,
+            session,
+            count: entries.length,
+            absentNotifications,
+            conflictsDetected,
+          },
+        });
+
+        // Evaluate 50% Weekly Absence Rule across sessions in the ISO week of attendanceDate
+        const { weekStart, weekEnd } = getIsoWeekRange(attendanceDate);
+        const alertCandidates = await db.query<{
+          student_id: string;
+          full_name: string;
+          student_code: string;
+          absent_sessions: string;
+          total_sessions: string;
+        }>(
+          `SELECT s.id AS student_id, s.full_name, s.student_code,
+                  COUNT(*) FILTER (WHERE ar.status = 'ABSENT')::text AS absent_sessions,
+                  COUNT(*)::text AS total_sessions
+           FROM students s
+           JOIN student_attendance_records ar ON ar.student_id = s.id
+           WHERE s.school_id = $1 AND s.section_id = $2
+             AND ar.submission_status = 'SUBMITTED'
+             AND ar.attendance_date >= $3::date
+             AND ar.attendance_date <= $4::date
+           GROUP BY s.id, s.full_name, s.student_code
+           HAVING COUNT(*) > 0
+              AND ROUND(100.0 * COUNT(*) FILTER (WHERE ar.status = 'ABSENT') / COUNT(*)) >= 50`,
+          [auth.schoolId, sectionId, weekStart, weekEnd]
+        );
+
+        if (alertCandidates.rows.length > 0) {
+          const directors = await db.query<{ id: string }>(
+            `SELECT u.id FROM users u JOIN roles r ON r.id = u.role_id
+             WHERE u.school_id = $1 AND r.code = 'DIRECTOR' AND u.account_status = 'ACTIVE'`,
+            [auth.schoolId]
+          );
+          for (const al of alertCandidates.rows) {
+            const absentSessions = Number(al.absent_sessions);
+            const totalSessions = Number(al.total_sessions);
+            const absencePct = Math.round((100 * absentSessions) / totalSessions);
+            triggeredAlerts.push({
+              studentId: al.student_id,
+              fullName: al.full_name,
+              studentCode: al.student_code,
+              absentSessions,
+              totalSessions,
+              absencePct,
+            });
+
+            const existingAlert = await db.query<{ id: string }>(
+              `SELECT id FROM audit_logs
+               WHERE school_id = $1
+                 AND action = 'ATTENDANCE_50PCT_ALERT_TRIGGERED'
+                 AND resource_id = $2
+                 AND metadata->>'weekStart' = $3
+               LIMIT 1`,
+              [auth.schoolId, al.student_id, weekStart]
+            );
+            if (!existingAlert.rows[0]) {
+              for (const dir of directors.rows) {
+                await sendNotification(db, {
+                  schoolId: auth.schoolId,
+                  recipientUserId: dir.id,
+                  channel: 'IN_APP',
+                  subject: `50% Weekly Absence Alert: ${al.full_name}`,
+                  body: `${al.full_name} (${sectionLabel}) reached ${absencePct}% absence (${absentSessions} of ${totalSessions} sessions) during ${weekStart} – ${weekEnd}.`,
+                  templateKey: `attendance_50pct_${al.student_id}_${weekStart}`,
+                }).catch(() => undefined);
+              }
+              await appendAuditLog(db, {
+                schoolId: auth.schoolId,
+                actorId: auth.userId,
+                actorUsername: auth.username,
+                actorRole: auth.roleCode,
+                action: 'ATTENDANCE_50PCT_ALERT_TRIGGERED',
+                resourceType: 'students',
+                resourceId: al.student_id,
+                outcome: 'SUCCESS',
+                classification: 'INTERNAL',
+                ipAddress: meta.ipAddress,
+                userAgent: meta.userAgent,
+                metadata: {
+                  studentId: al.student_id,
+                  studentName: al.full_name,
+                  studentCode: al.student_code,
+                  sectionId,
+                  sectionName,
+                  sectionLabel,
+                  actorName: auth.fullName,
+                  weekStart,
+                  weekEnd,
+                  absentSessions,
+                  totalSessions,
+                  absencePct,
+                },
+              });
+            }
+          }
+        }
+      }
+
+      res.json({
+        ok: true,
+        recorded: entries.length,
+        submissionStatus,
+        session,
+        absentNotifications,
+        conflictsDetected,
+        triggeredAlerts,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Attendance class stats -- GET /attendance/stats?sectionId=...&date=...&session=...
+  router.get('/attendance/stats', requirePermission('academics.attendance.mark'), async (req, res, next) => {
+    try {
+      const db = await dbProvider();
+      const auth = req.auth!;
+      const sectionId = typeof req.query.sectionId === 'string' ? req.query.sectionId : '';
+      const dateStr =
+        typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
+          ? req.query.date
+          : new Date().toISOString().slice(0, 10);
+      const session = normalizeAttSession(req.query.session);
+      if (!sectionId) {
+        res.status(400).json({ error: 'sectionId required' });
+        return;
+      }
+      const allowed = await canTeacherManageClass(db, auth, sectionId, null, req);
+      if (!allowed) {
+        res.status(403).json({ error: 'Not authorized' });
+        return;
+      }
+
+      const { weekStart, weekEnd } = getIsoWeekRange(dateStr);
+
+      const [secRes, dayRes, totalRes, weekRes, alertRes, activityRes] = await Promise.all([
+        db.query<{ name: string; grade_name: string }>(
+          `SELECT sec.name, g.name AS grade_name FROM sections sec JOIN grades g ON g.id = sec.grade_id WHERE sec.id = $1 AND sec.school_id = $2`,
+          [sectionId, auth.schoolId]
+        ),
+        db.query<{ status: string; submission_status: string; cnt: string }>(
+          `SELECT status, MAX(submission_status) AS submission_status, COUNT(*)::text AS cnt
+           FROM student_attendance_records
+           WHERE school_id = $1 AND section_id = $2 AND attendance_date = $3 AND session = $4
+           GROUP BY status`,
+          [auth.schoolId, sectionId, dateStr, session]
+        ),
+        db.query<{ c: string }>(
+          `SELECT COUNT(*)::text AS c FROM students
+           WHERE school_id = $1 AND section_id = $2 AND enrollment_status IN ('ENROLLED','NEW_ADMISSION','TRANSFERRED_IN')`,
+          [auth.schoolId, sectionId]
+        ),
+        db.query<{
+          attendance_date: string;
+          total: string;
+          present: string;
+          absent: string;
+          late: string;
+          excused: string;
+        }>(
+          `SELECT attendance_date::text,
+                  COUNT(*)::text AS total,
+                  COUNT(*) FILTER (WHERE status = 'PRESENT')::text AS present,
+                  COUNT(*) FILTER (WHERE status = 'ABSENT')::text AS absent,
+                  COUNT(*) FILTER (WHERE status = 'LATE')::text AS late,
+                  COUNT(*) FILTER (WHERE status = 'EXCUSED')::text AS excused
+           FROM student_attendance_records
+           WHERE school_id = $1 AND section_id = $2
+             AND attendance_date >= $3::date
+             AND attendance_date <= $4::date
+           GROUP BY attendance_date
+           ORDER BY attendance_date ASC`,
+          [auth.schoolId, sectionId, weekStart, weekEnd]
+        ),
+        db.query<{
+          student_id: string;
+          full_name: string;
+          student_code: string;
+          absent_days: string;
+          total_days: string;
+        }>(
+          `SELECT s.id AS student_id, s.full_name, s.student_code,
+                  COUNT(*) FILTER (WHERE ar.status = 'ABSENT')::text AS absent_days,
+                  COUNT(*)::text AS total_days
+           FROM students s
+           JOIN student_attendance_records ar ON ar.student_id = s.id
+           WHERE s.school_id = $1 AND s.section_id = $2
+             AND ar.attendance_date >= $3::date
+             AND ar.attendance_date <= $4::date
+           GROUP BY s.id, s.full_name, s.student_code
+           HAVING COUNT(*) > 0
+              AND ROUND(100.0 * COUNT(*) FILTER (WHERE ar.status = 'ABSENT') / COUNT(*)) >= 50
+           ORDER BY ROUND(100.0 * COUNT(*) FILTER (WHERE ar.status = 'ABSENT') / COUNT(*)) DESC, s.full_name ASC`,
+          [auth.schoolId, sectionId, weekStart, weekEnd]
+        ),
+        db.query<{ attendance_date: string; session: string; submission_status: string; total: string; present: string; submitted_at: string }>(
+          `SELECT attendance_date::text, session, MAX(submission_status) AS submission_status,
+                  COUNT(*)::text AS total,
+                  COUNT(*) FILTER (WHERE status = 'PRESENT')::text AS present,
+                  MAX(recorded_at)::text AS submitted_at
+           FROM student_attendance_records
+           WHERE school_id = $1 AND section_id = $2
+           GROUP BY attendance_date, session
+           ORDER BY attendance_date DESC, session DESC LIMIT 8`,
+          [auth.schoolId, sectionId]
+        ),
+      ]);
+
+      const total = Number(totalRes.rows[0]?.c ?? 0);
+      const counts: Record<string, number> = {};
+      let submissionStatus: 'NOT_MARKED' | 'DRAFT' | 'SUBMITTED' = 'NOT_MARKED';
+      for (const r of dayRes.rows) {
+        counts[r.status] = Number(r.cnt);
+        if (r.submission_status === 'SUBMITTED') submissionStatus = 'SUBMITTED';
+        else if (r.submission_status === 'DRAFT' && submissionStatus !== 'SUBMITTED') submissionStatus = 'DRAFT';
+      }
+
+      const sectionName = secRes.rows[0]?.name ?? '';
+      const gradeName = secRes.rows[0]?.grade_name ?? '';
+
+      res.json({
+        date: dateStr,
+        session,
+        submissionStatus,
+        sectionName,
+        gradeName,
+        weekStart,
+        weekEnd,
+        total,
+        present: counts['PRESENT'] ?? 0,
+        absent: counts['ABSENT'] ?? 0,
+        late: counts['LATE'] ?? 0,
+        excused: counts['EXCUSED'] ?? 0,
+        attendanceRate: total > 0 ? Math.round((100 * (counts['PRESENT'] ?? 0)) / total) : 0,
+        weekTrend: weekRes.rows.map((w) => ({
+          attendance_date: w.attendance_date,
+          total: Number(w.total),
+          present: Number(w.present),
+          absent: Number(w.absent),
+          late: Number(w.late),
+          excused: Number(w.excused),
+        })),
+        weeklyAbsenceAlerts: alertRes.rows.map((al) => {
+          const absentSessions = Number(al.absent_days);
+          const totalSessions = Number(al.total_days);
+          return {
+            ...al,
+            section_id: sectionId,
+            section_name: sectionName,
+            grade_name: gradeName,
+            week_start: weekStart,
+            week_end: weekEnd,
+            absent_sessions: absentSessions,
+            total_sessions: totalSessions,
+            absence_pct: totalSessions > 0 ? Math.round((100 * absentSessions) / totalSessions) : 0,
+          };
+        }),
+        recentHistory: activityRes.rows,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Class Attendance Reports, Class-Wise Summary, Weekly Summary & Activities
+  router.get('/attendance/reports', requirePermission('academics.attendance.mark'), async (req, res, next) => {
+    try {
+      const db = await dbProvider();
+      const auth = req.auth!;
+      const sectionId = typeof req.query.sectionId === 'string' ? req.query.sectionId : '';
+      const dateStr =
+        typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
+          ? req.query.date
+          : new Date().toISOString().slice(0, 10);
+      const session = normalizeAttSession(req.query.session);
+      const rawPeriod = typeof req.query.period === 'string' ? req.query.period.toLowerCase() : 'daily';
+      const period = (['daily', 'weekly', 'monthly', 'yearly'].includes(rawPeriod) ? rawPeriod : 'daily') as
+        | 'daily'
+        | 'weekly'
+        | 'monthly'
+        | 'yearly';
+
+      if (!sectionId) {
+        res.status(400).json({ error: 'sectionId required' });
+        return;
+      }
+      const allowed = await canTeacherManageClass(db, auth, sectionId, null, req);
+      if (!allowed) {
+        res.status(403).json({ error: 'Not authorized' });
+        return;
+      }
+
+      const payload = await buildAttendanceReportPayload(
+        db,
+        auth.schoolId,
+        auth.userId,
+        auth.roleCode,
+        sectionId,
+        dateStr,
+        session,
+        period
+      );
+      res.json(payload);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Log when teacher opens / views class attendance report
+  router.post('/attendance/report-viewed', requirePermission('academics.attendance.mark'), async (req, res, next) => {
+    try {
+      const schema = z.object({
+        sectionId: z.string().uuid(),
+        period: z.enum(['daily', 'weekly', 'monthly', 'yearly']).optional().default('daily'),
+        date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+      });
+      const parsed = schema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid report view payload' });
+        return;
+      }
+      const db = await dbProvider();
+      const auth = req.auth!;
+      const allowed = await canTeacherManageClass(db, auth, parsed.data.sectionId, null, req);
+      if (!allowed) {
+        res.status(403).json({ error: 'Not authorized' });
+        return;
+      }
+      const secRes = await db.query<{ name: string; grade_name: string }>(
+        `SELECT sec.name, g.name AS grade_name FROM sections sec JOIN grades g ON g.id = sec.grade_id WHERE sec.id = $1 AND sec.school_id = $2`,
+        [parsed.data.sectionId, auth.schoolId]
+      );
+      const secLabel = secRes.rows[0] ? `${secRes.rows[0].grade_name} – ${secRes.rows[0].name}` : parsed.data.sectionId;
+      const meta = getClientMeta(req);
+      await appendAuditLog(db, {
+        schoolId: auth.schoolId,
+        actorId: auth.userId,
+        actorUsername: auth.username,
+        actorRole: auth.roleCode,
+        action: 'ATTENDANCE_REPORT_VIEWED',
+        resourceType: 'sections',
+        resourceId: parsed.data.sectionId,
+        outcome: 'SUCCESS',
+        classification: 'INTERNAL',
+        ipAddress: meta.ipAddress,
+        userAgent: meta.userAgent,
+        metadata: {
+          sectionId: parsed.data.sectionId,
+          sectionLabel: secLabel,
+          actorName: auth.fullName,
+          period: parsed.data.period,
+          date: parsed.data.date ?? new Date().toISOString().slice(0, 10),
+        },
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Export Class Attendance Report as PDF
+  router.get('/attendance/report.pdf', requirePermission('academics.attendance.mark'), async (req, res, next) => {
+    try {
+      const db = await dbProvider();
+      const auth = req.auth!;
+      const sectionId = typeof req.query.sectionId === 'string' ? req.query.sectionId : '';
+      const dateStr =
+        typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
+          ? req.query.date
+          : new Date().toISOString().slice(0, 10);
+      const session = normalizeAttSession(req.query.session);
+      const rawPeriod = typeof req.query.period === 'string' ? req.query.period.toLowerCase() : 'daily';
+      const period = (['daily', 'weekly', 'monthly', 'yearly'].includes(rawPeriod) ? rawPeriod : 'daily') as
+        | 'daily'
+        | 'weekly'
+        | 'monthly'
+        | 'yearly';
+
+      if (!sectionId) {
+        res.status(400).json({ error: 'sectionId required' });
+        return;
+      }
+      const allowed = await canTeacherManageClass(db, auth, sectionId, null, req);
+      if (!allowed) {
+        res.status(403).json({ error: 'Not authorized' });
+        return;
+      }
+
+      const report = await buildAttendanceReportPayload(
+        db,
+        auth.schoolId,
+        auth.userId,
+        auth.roleCode,
+        sectionId,
+        dateStr,
+        session,
+        period
+      );
+      const sectionLabel = report.section
+        ? `${report.section.gradeName} – ${report.section.name}`
+        : sectionId;
+      const reqLang = resolveRequestLang(req);
+      const pdfLabels = getPdfLabels(reqLang);
+      const ts = formatAddisAbabaTimestamp(new Date(), reqLang);
+      const meta = getClientMeta(req);
 
       await appendAuditLog(db, {
         schoolId: auth.schoolId,
         actorId: auth.userId,
         actorUsername: auth.username,
         actorRole: auth.roleCode,
-        action: 'ATTENDANCE_REGISTER_SUBMITTED',
+        action: 'ATTENDANCE_REPORT_EXPORTED',
         resourceType: 'sections',
         resourceId: sectionId,
         outcome: 'SUCCESS',
         classification: 'INTERNAL',
         ipAddress: meta.ipAddress,
         userAgent: meta.userAgent,
-        metadata: { attendanceDate, count: entries.length, absentNotifications, conflictsDetected },
+        metadata: { sectionId, sectionLabel, actorName: auth.fullName, period, date: dateStr },
       });
 
-      res.json({ ok: true, recorded: entries.length, absentNotifications, conflictsDetected });
+      const doc = new PDFDocument({ margin: 44, size: 'A4' });
+      const { regularFont, boldFont } = configureEthiopicPdfDocument(doc);
+      const chunks: Buffer[] = [];
+      doc.on('data', (c: Buffer) => chunks.push(c));
+      const pdfDone = new Promise<Buffer>((resolve) => {
+        doc.on('end', () => resolve(Buffer.concat(chunks)));
+      });
+
+      doc.font(boldFont).fontSize(15).fillColor('#1e3a5f').text(pdfLabels.schoolTitle);
+      doc.font(boldFont).fontSize(12).fillColor('#0f172a').text(`Class Attendance Report (${period.toUpperCase()})`);
+      doc.font(regularFont).fontSize(10).fillColor('#475569').text(`Class: ${sectionLabel} | Enrolled: ${report.section?.enrolledCount ?? 0}`);
+      doc.text(`Reference Date: ${dateStr} (${gregorianToEthiopian(dateStr).formatted}) | Session: ${session === 'AFTERNOON' ? 'Afternoon' : 'Morning'}`);
+      doc.text(`${pdfLabels.generatedLabel}: ${ts.ethiopian} (${ts.gregorian}) | Teacher: ${auth.fullName}`);
+      doc.moveDown(0.8);
+
+      // Table Header
+      doc.font(boldFont).fontSize(9.5).fillColor('#1e3a5f');
+      const startX = 44;
+      let y = doc.y;
+      doc.text('Period / Date', startX, y, { width: 170 });
+      doc.text('Total', startX + 175, y, { width: 50, align: 'right' });
+      doc.text('Present', startX + 230, y, { width: 55, align: 'right' });
+      doc.text('Absent', startX + 290, y, { width: 55, align: 'right' });
+      doc.text('Late', startX + 350, y, { width: 45, align: 'right' });
+      doc.text('Excused', startX + 400, y, { width: 55, align: 'right' });
+      doc.text('Rate', startX + 460, y, { width: 45, align: 'right' });
+      doc.moveDown(0.4);
+      doc.moveTo(startX, doc.y).lineTo(551, doc.y).strokeColor('#cbd5e1').stroke();
+      doc.moveDown(0.35);
+
+      doc.font(regularFont).fontSize(9.5).fillColor('#0f172a');
+      for (const row of report.reportRows) {
+        y = doc.y;
+        doc.text(row.label, startX, y, { width: 170 });
+        doc.text(String(row.total), startX + 175, y, { width: 50, align: 'right' });
+        doc.text(String(row.present), startX + 230, y, { width: 55, align: 'right' });
+        doc.text(String(row.absent), startX + 290, y, { width: 55, align: 'right' });
+        doc.text(String(row.late), startX + 350, y, { width: 45, align: 'right' });
+        doc.text(String(row.excused), startX + 400, y, { width: 55, align: 'right' });
+        doc.text(`${row.rate}%`, startX + 460, y, { width: 45, align: 'right' });
+        doc.moveDown(0.4);
+      }
+
+      doc.moveDown(0.8);
+      doc.font(boldFont).fontSize(11).fillColor('#1e3a5f').text('Assigned Classes Summary (Selected Date)');
+      doc.moveDown(0.3);
+      doc.font(regularFont).fontSize(9.5).fillColor('#0f172a');
+      for (const cw of report.classWiseReports) {
+        doc.text(
+          `- ${cw.gradeName} – ${cw.sectionName}: Present ${cw.present}, Absent ${cw.absent}, Late ${cw.late}, Excused ${cw.excused} (${cw.rate}%)`
+        );
+      }
+
+      doc.end();
+      const buffer = await pdfDone;
+      const safeSec = (report.section?.name ?? 'Class').replace(/[^a-zA-Z0-9_-]+/g, '_');
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="AMHSMS_Attendance_${safeSec}_${period}.pdf"`);
+      res.send(buffer);
     } catch (err) {
       next(err);
     }
   });
-
-  // ----------------- 3. GRADEBOOK, CA MARKS & OFFICIAL REPORT CARDS -----------------
   router.get('/gradebook/assessments', async (req, res, next) => {
     try {
       const db = await dbProvider();
@@ -1567,6 +2619,198 @@ export function createAcademicsRouter(dbProvider: () => Promise<DbClient>) {
     } catch (err) {
       next(err);
     }
+  });
+
+  // ─────────── SEMESTER GRADE SHEETS ───────────────────────────────────────
+
+  // GET /academics/semester-marks – list sheets for teacher (or all for head review)
+  router.get('/semester-marks', async (req, res, next) => {
+    try {
+      const db = await dbProvider();
+      const auth = req.auth!;
+      const { sectionId, subjectId, semester, examType } = req.query as Record<string, string>;
+
+      let where = `sgs.school_id = $1`;
+      const params: unknown[] = [auth.schoolId];
+
+      if (auth.roleCode === 'TEACHER') {
+        const tch = await resolveTeacherProfile(db, auth.schoolId, auth.userId);
+        if (!tch) { res.json({ sheets: [] }); return; }
+        params.push(tch.id);
+        where += ` AND sgs.teacher_id = $${params.length}`;
+      }
+      if (sectionId) { params.push(sectionId); where += ` AND sgs.section_id = $${params.length}`; }
+      if (subjectId) { params.push(subjectId); where += ` AND sgs.subject_id = $${params.length}`; }
+      if (semester)  { params.push(semester);  where += ` AND sgs.semester = $${params.length}`; }
+      if (examType)  { params.push(examType);  where += ` AND sgs.exam_type = $${params.length}`; }
+
+      const rows = await db.query(
+        `SELECT sgs.*, sec.name AS section_name, g.name AS grade_name,
+                sub.name AS subject_name, ts.full_name AS teacher_name,
+                (SELECT COUNT(*) FROM semester_grade_entries e WHERE e.sheet_id = sgs.id) AS entry_count
+         FROM semester_grade_sheets sgs
+         JOIN sections sec ON sec.id = sgs.section_id
+         JOIN grades g ON g.id = sec.grade_id
+         JOIN subjects sub ON sub.id = sgs.subject_id
+         JOIN teachers_staff ts ON ts.id = sgs.teacher_id
+         WHERE ${where}
+         ORDER BY sgs.created_at DESC LIMIT 100`,
+        params
+      );
+      res.json({ sheets: rows.rows });
+    } catch (err) { next(err); }
+  });
+
+  // GET /academics/semester-marks/:sheetId/entries – load roster with current scores
+  router.get('/semester-marks/:sheetId/entries', async (req, res, next) => {
+    try {
+      const db = await dbProvider();
+      const auth = req.auth!;
+      const { sheetId } = req.params;
+
+      const sheetRow = await db.query<{
+        id: string; school_id: string; section_id: string; teacher_id: string; status: string;
+      }>(`SELECT id, school_id, section_id, teacher_id, status FROM semester_grade_sheets WHERE id = $1`, [sheetId]);
+      const sheet = sheetRow.rows[0];
+      if (!sheet || sheet.school_id !== auth.schoolId) { res.status(404).json({ error: 'Sheet not found' }); return; }
+
+      const entries = await db.query(
+        `SELECT s.id AS student_id, s.student_code, s.full_name,
+                e.id AS entry_id, e.classwork, e.homework, e.quiz, e.test, e.midterm, e.total
+         FROM students s
+         LEFT JOIN semester_grade_entries e ON e.student_id = s.id AND e.sheet_id = $1
+         WHERE s.section_id = $2 AND s.school_id = $3
+           AND s.enrollment_status IN ('ENROLLED','NEW_ADMISSION','TRANSFERRED_IN')
+         ORDER BY s.full_name`,
+        [sheetId, sheet.section_id, auth.schoolId]
+      );
+      res.json({ sheet: sheetRow.rows[0], entries: entries.rows });
+    } catch (err) { next(err); }
+  });
+
+  // POST /academics/semester-marks – create or get sheet, upsert entries
+  router.post('/semester-marks', requirePermission('academics.grades.manage'), async (req, res, next) => {
+    try {
+      const db = await dbProvider();
+      const auth = req.auth!;
+      const tch = await resolveTeacherProfile(db, auth.schoolId, auth.userId);
+      if (!tch) { res.status(403).json({ error: 'Teacher profile not found' }); return; }
+
+      const bodySchema = z.object({
+        sectionId:    z.string().uuid(),
+        subjectId:    z.string().uuid(),
+        semester:     z.string().min(1).max(30).default('First Semester'),
+        examType:     z.enum(['Midterm','Final']).default('Midterm'),
+        academicYear: z.string().min(1).max(20).default('2019 E.C.'),
+        status:       z.enum(['DRAFT','SUBMITTED']).default('DRAFT'),
+        entries: z.array(z.object({
+          studentId: z.string().uuid(),
+          classwork: z.number().min(0).max(20).nullable().optional(),
+          homework:  z.number().min(0).max(10).nullable().optional(),
+          quiz:      z.number().min(0).max(10).nullable().optional(),
+          test:      z.number().min(0).max(20).nullable().optional(),
+          midterm:   z.number().min(0).max(40).nullable().optional(),
+        })),
+      });
+      const parsed = bodySchema.safeParse(req.body);
+      if (!parsed.success) { res.status(400).json({ error: 'Invalid semester marks data', details: parsed.error.flatten() }); return; }
+      const d = parsed.data;
+
+      // Verify teacher owns this section/subject assignment
+      const assignCheck = await db.query(
+        `SELECT id FROM teacher_subject_assignments WHERE school_id=$1 AND teacher_id=$2 AND section_id=$3 AND subject_id=$4 LIMIT 1`,
+        [auth.schoolId, tch.id, d.sectionId, d.subjectId]
+      );
+      if (!assignCheck.rows[0]) { res.status(403).json({ error: 'You are not assigned to this class/subject' }); return; }
+
+      // Upsert sheet
+      const sheetRes = await db.query<{ id: string; status: string }>(
+        `INSERT INTO semester_grade_sheets
+           (school_id, academic_year, semester, section_id, subject_id, teacher_id, exam_type, status, submitted_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+         ON CONFLICT (school_id, academic_year, semester, section_id, subject_id, exam_type)
+         DO UPDATE SET
+           status = CASE WHEN semester_grade_sheets.status = 'APPROVED' THEN 'APPROVED'
+                         ELSE EXCLUDED.status END,
+           submitted_at = CASE WHEN EXCLUDED.status = 'SUBMITTED' THEN NOW() ELSE semester_grade_sheets.submitted_at END,
+           updated_at = NOW()
+         RETURNING id, status`,
+        [auth.schoolId, d.academicYear, d.semester, d.sectionId, d.subjectId, tch.id, d.examType,
+         d.status, d.status === 'SUBMITTED' ? new Date().toISOString() : null]
+      );
+      const sheetId = sheetRes.rows[0]!.id;
+
+      // Upsert entries
+      for (const entry of d.entries) {
+        await db.query(
+          `INSERT INTO semester_grade_entries (sheet_id, student_id, classwork, homework, quiz, test, midterm, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,NOW())
+           ON CONFLICT (sheet_id, student_id)
+           DO UPDATE SET
+             classwork  = COALESCE(EXCLUDED.classwork,  semester_grade_entries.classwork),
+             homework   = COALESCE(EXCLUDED.homework,   semester_grade_entries.homework),
+             quiz       = COALESCE(EXCLUDED.quiz,       semester_grade_entries.quiz),
+             test       = COALESCE(EXCLUDED.test,       semester_grade_entries.test),
+             midterm    = COALESCE(EXCLUDED.midterm,    semester_grade_entries.midterm),
+             updated_at = NOW()`,
+          [sheetId, entry.studentId, entry.classwork ?? null, entry.homework ?? null,
+           entry.quiz ?? null, entry.test ?? null, entry.midterm ?? null]
+        );
+      }
+
+      res.json({ ok: true, sheetId, status: d.status });
+    } catch (err) { next(err); }
+  });
+
+  // POST /academics/semester-marks/:sheetId/review – Head approves or returns
+  router.post('/semester-marks/:sheetId/review', requirePermission('academics.grades.verify'), async (req, res, next) => {
+    try {
+      const db = await dbProvider();
+      const auth = req.auth!;
+      const { sheetId } = req.params;
+      const bodySchema = z.object({
+        action: z.enum(['APPROVE','RETURN']),
+        reason: z.string().max(500).optional(),
+      });
+      const parsed = bodySchema.safeParse(req.body);
+      if (!parsed.success) { res.status(400).json({ error: 'Invalid review data' }); return; }
+      const { action, reason } = parsed.data;
+
+      const result = await db.query(
+        `UPDATE semester_grade_sheets
+         SET status = $1, reviewed_by = $2, reviewed_at = NOW(), return_reason = $3, updated_at = NOW()
+         WHERE id = $4 AND school_id = $5 AND status IN ('SUBMITTED','UNDER_REVIEW')
+         RETURNING id`,
+        [action === 'APPROVE' ? 'APPROVED' : 'RETURNED', auth.userId, reason ?? null, sheetId, auth.schoolId]
+      );
+      if (!result.rows[0]) { res.status(404).json({ error: 'Sheet not found or not in reviewable state' }); return; }
+      res.json({ ok: true, sheetId, status: action === 'APPROVE' ? 'APPROVED' : 'RETURNED' });
+    } catch (err) { next(err); }
+  });
+
+  // GET /academics/semester-marks/student/:studentId – student/parent view
+  router.get('/semester-marks/student/:studentId', async (req, res, next) => {
+    try {
+      const db = await dbProvider();
+      const auth = req.auth!;
+      const { studentId } = req.params;
+
+      const ok = await canAccessStudentRecord(db, auth, studentId, req, 'semester marks');
+      if (!ok) { res.status(403).json({ error: 'Not authorized' }); return; }
+
+      const rows = await db.query(
+        `SELECT sgs.semester, sgs.exam_type, sgs.academic_year, sgs.status,
+                sub.name AS subject_name, sub.code AS subject_code,
+                e.classwork, e.homework, e.quiz, e.test, e.midterm, e.total
+         FROM semester_grade_entries e
+         JOIN semester_grade_sheets sgs ON sgs.id = e.sheet_id
+         JOIN subjects sub ON sub.id = sgs.subject_id
+         WHERE e.student_id = $1 AND sgs.school_id = $2 AND sgs.status = 'APPROVED'
+         ORDER BY sgs.academic_year, sgs.semester, sub.name`,
+        [studentId, auth.schoolId]
+      );
+      res.json({ results: rows.rows });
+    } catch (err) { next(err); }
   });
 
   return router;
