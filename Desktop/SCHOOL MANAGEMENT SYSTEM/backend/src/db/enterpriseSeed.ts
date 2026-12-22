@@ -19,6 +19,12 @@ const EXTRA_ENTERPRISE_ROLES = [
   { code: 'TRANSPORT_COORDINATOR', name: 'Transport & Fleet Coordinator', desc: 'Manages school vehicles, routes, stops, inspections, and rider assignments', priv: false, limit: 0 },
   { code: 'FACILITY_SECURITY_OFFICER', name: 'Campus Facilities & Gate Security Officer', desc: 'Manages front-desk visitor logs, campus maintenance tickets, and facility safety inspections', priv: false, limit: 0 },
   { code: 'QA_OFFICER', name: 'Quality Assurance Officer', desc: 'Conducts MoE School Inspection Framework (SIP) evaluations and corrective action tracking', priv: false, limit: 0 },
+  // Wave 1 fix: roles that had permission grants but were missing role definitions
+  { code: 'STUDENT', name: 'Student', desc: 'Accesses own timetable, assignments, results, fees, and library loans', priv: false, limit: 0 },
+  { code: 'PARENT', name: 'Parent / Guardian', desc: 'Views linked child progress, fees, attendance, and communicates with teachers', priv: false, limit: 0 },
+  { code: 'LIBRARIAN', name: 'Librarian', desc: 'Manages library catalogue, book loans, reservations, and overdue notices', priv: false, limit: 0 },
+  { code: 'SECURITY_OFFICER', name: 'Campus Security Officer', desc: 'Manages gate visitor logs, security incidents, and facility access', priv: false, limit: 0 },
+  { code: 'AUDITOR', name: 'Internal Auditor', desc: 'Read-only access to audit logs, security events, and financial summaries', priv: true, limit: 0 },
 ];
 
 const EXTRA_ENTERPRISE_PERMISSIONS = [
@@ -61,10 +67,33 @@ const EXTRA_ENTERPRISE_PERMISSIONS = [
   { code: 'system.settings.manage', cat: 'Admin', desc: 'Configure school settings, grading scales, custom fields, and backups', stepUp: true },
   { code: 'workflows.use', cat: 'Communication', desc: 'Submit and track structured inter-portal workflows', stepUp: false },
   { code: 'files.upload', cat: 'Communication', desc: 'Upload validated file attachments within role scope', stepUp: false },
+  // Wave 1 fix: permissions for newly defined roles
+  { code: 'portal.student.view', cat: 'Portal', desc: 'Access own Student Self-Service Portal', stepUp: false },
+  { code: 'portal.parent.view', cat: 'Portal', desc: 'Access Parent Family Portal for linked children', stepUp: false },
+  { code: 'portal.librarian.view', cat: 'Portal', desc: 'Access Librarian catalogue and circulation management portal', stepUp: false },
+  { code: 'library.manage', cat: 'Facilities', desc: 'Add books, issue loans, process returns, and manage reservations', stepUp: false },
+  { code: 'library.borrow_view', cat: 'Facilities', desc: 'Browse library catalogue and place reservations', stepUp: false },
+  { code: 'portal.security_officer.view', cat: 'Portal', desc: 'Access Campus Security Officer portal for visitor logs and incidents', stepUp: false },
+  { code: 'portal.auditor.view', cat: 'Portal', desc: 'Access Internal Auditor read-only portal', stepUp: false },
+  { code: 'portal.teacher.view', cat: 'Portal', desc: 'Access Teacher Workbench Portal', stepUp: false },
+  { code: 'portal.registrar.view', cat: 'Portal', desc: 'Access Registrar & Admissions Portal', stepUp: false },
+  { code: 'portal.finance.view', cat: 'Portal', desc: 'Access Finance & Fee Management Portal', stepUp: false },
+  { code: 'portal.director.view', cat: 'Portal', desc: 'Access Director Executive Dashboard Portal', stepUp: false },
+  { code: 'portal.vice_director.view', cat: 'Portal', desc: 'Access Vice Director Operations Portal', stepUp: false },
+  { code: 'messaging.use', cat: 'Communication', desc: 'Send and receive direct messages within role scope', stepUp: false },
+  { code: 'academics.timetable.view', cat: 'Academics', desc: 'View subject timetable and lesson slots', stepUp: false },
+  { code: 'academics.timetable.manage', cat: 'Academics', desc: 'Create and edit timetable slots and room assignments', stepUp: false },
+  { code: 'academics.report_cards.view', cat: 'Academics', desc: 'View published student report cards', stepUp: false },
+  { code: 'academics.attendance.mark', cat: 'Attendance', desc: 'Record student daily attendance', stepUp: false },
+  { code: 'academics.early_warning.manage', cat: 'Academics', desc: 'Create and review early warning interventions', stepUp: false },
+  { code: 'finance.payments.collect', cat: 'Finance', desc: 'Record fee payments and issue receipts', stepUp: false },
+  { code: 'finance.invoices.view_own', cat: 'Finance', desc: 'View fee invoices for assigned students', stepUp: false },
+  { code: 'security_soc.overview.view', cat: 'Security', desc: 'View SOC security event overview', stepUp: false },
 ];
 
 const ROLE_PERMISSION_GRANTS: Record<string, string[]> = {
   DIRECTOR: [
+    'portal.director.view',
     'portal.governance.view',
     'portal.academic_affairs.view',
     'portal.department.view',
@@ -85,6 +114,7 @@ const ROLE_PERMISSION_GRANTS: Record<string, string[]> = {
     'files.upload',
   ],
   VICE_DIRECTOR: [
+    'portal.vice_director.view',
     'portal.governance.view',
     'governance.manage',
     'portal.academic_affairs.view',
@@ -124,8 +154,8 @@ const ROLE_PERMISSION_GRANTS: Record<string, string[]> = {
     'messaging.use',
     'files.upload',
   ],
-  REGISTRAR: ['workflows.use', 'files.upload'],
-  TEACHER: ['workflows.use', 'files.upload'],
+  REGISTRAR: ['portal.registrar.view', 'workflows.use', 'files.upload'],
+  TEACHER: ['portal.teacher.view', 'workflows.use', 'files.upload'],
   DEPARTMENT_HEAD: [
     'portal.department.view',
     'academics.curriculum.manage',
@@ -147,8 +177,20 @@ const ROLE_PERMISSION_GRANTS: Record<string, string[]> = {
     'workflows.use',
     'messaging.use',
   ],
-  STUDENT: ['workflows.use', 'files.upload'],
-  PARENT: ['workflows.use', 'files.upload'],
+  STUDENT: [
+    'portal.student.view',
+    'workflows.use',
+    'files.upload',
+    'library.borrow_view',
+    'messaging.use',
+    'academics.timetable.view',
+  ],
+  PARENT: [
+    'portal.parent.view',
+    'workflows.use',
+    'library.borrow_view',
+    'messaging.use',
+  ],
   EXAM_COORDINATOR: [
     'portal.exam.view',
     'exams.rooms.manage',
@@ -166,7 +208,7 @@ const ROLE_PERMISSION_GRANTS: Record<string, string[]> = {
     'workflows.use',
     'messaging.use',
   ],
-  LIBRARIAN: ['portal.library.view', 'workflows.use'],
+  LIBRARIAN: ['portal.library.view', 'portal.librarian.view', 'library.manage', 'library.borrow_view', 'student_records.view_authorized', 'school_profile.view', 'workflows.use'],
   LAB_TECHNICIAN: [
     'portal.laboratory.view',
     'laboratory.manage',
@@ -175,7 +217,7 @@ const ROLE_PERMISSION_GRANTS: Record<string, string[]> = {
     'school_profile.view',
     'workflows.use',
   ],
-  FINANCE_OFFICER: ['workflows.use', 'files.upload'],
+  FINANCE_OFFICER: ['portal.finance.view', 'workflows.use', 'files.upload'],
   CASHIER: [
     'portal.cashier.view',
     'cashier.shift.manage',
@@ -273,8 +315,21 @@ const ROLE_PERMISSION_GRANTS: Record<string, string[]> = {
     'school_profile.update',
     'workflows.use',
   ],
-  SECURITY_OFFICER: ['system.settings.manage', 'workflows.use'],
-  AUDITOR: ['audit_reports.view_authorized', 'school_profile.view'],
+  SECURITY_OFFICER: [
+    'portal.security_officer.view',
+    'portal.facilities.view',
+    'facilities.manage',
+    'facilities.view',
+    'school_profile.view',
+    'workflows.use',
+  ],
+  AUDITOR: [
+    'portal.auditor.view',
+    'audit_reports.view_authorized',
+    'security_reports.view_authorized',
+    'finance_reports.view',
+    'school_profile.view',
+  ],
 };
 
 const NEW_USER_ACCOUNTS = [
@@ -293,6 +348,10 @@ const NEW_USER_ACCOUNTS = [
   { username: 'transport.aykel', email: 'transport@aykelmesenado.edu.et', fullName: 'Ato Tesfaw Kebede (Transport Coordinator)', roleCode: 'TRANSPORT_COORDINATOR', deptCode: 'FACILITIES', ceiling: 'INTERNAL', limit: 0 },
   { username: 'facilities.aykel', email: 'facilities@aykelmesenado.edu.et', fullName: 'Ato Kassahun Belay (Campus Facilities & Security)', roleCode: 'FACILITY_SECURITY_OFFICER', deptCode: 'FACILITIES', ceiling: 'INTERNAL', limit: 0 },
   { username: 'qa.aykel', email: 'qa@aykelmesenado.edu.et', fullName: 'W/ro Genet Hailu (Quality Assurance)', roleCode: 'QA_OFFICER', deptCode: 'QUALITY_ASSURANCE', ceiling: 'INTERNAL', limit: 0 },
+  // Wave 1 fix: accounts for roles that had no seeded user
+  { username: 'librarian.aykel', email: 'library@aykelmesenado.edu.et', fullName: 'Ato Getachew Worku (Head Librarian)', roleCode: 'LIBRARIAN', deptCode: 'LIBRARY', ceiling: 'INTERNAL', limit: 0 },
+  { username: 'security.aykel', email: 'security@aykelmesenado.edu.et', fullName: 'Ato Fentahun Girma (Campus Security Officer)', roleCode: 'SECURITY_OFFICER', deptCode: 'FACILITIES', ceiling: 'INTERNAL', limit: 0 },
+  { username: 'auditor.aykel', email: 'auditor@aykelmesenado.edu.et', fullName: 'Ato Tesfaye Mamo (Internal Auditor)', roleCode: 'AUDITOR', deptCode: 'FINANCE', ceiling: 'RESTRICTED', limit: 0 },
 ];
 
 export async function ensureEnterpriseSeedData(db: DbClient, schoolId: string): Promise<void> {
