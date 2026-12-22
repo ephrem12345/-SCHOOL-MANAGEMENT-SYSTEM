@@ -15,21 +15,27 @@ export function createNotificationRouter(dbProvider: () => Promise<DbClient>) {
   /**
    * GET /notifications/my
    * Fetch the current user's in-app notifications (paginated).
+   * Includes unread count.
    */
   router.get('/my', async (req, res, next) => {
     try {
       const db = await dbProvider();
-      const limit = Math.min(Number(req.query.limit ?? 30), 100);
+      const limit = Math.min(Number(req.query.limit ?? 50), 100);
       const offset = Number(req.query.offset ?? 0);
       const rows = await db.query(
-        `SELECT id, subject, body, template_key, status, created_at
+        `SELECT id, subject, body, template_key, status, read_at, created_at
          FROM notification_deliveries
          WHERE school_id = $1 AND recipient_user_id = $2 AND channel = 'IN_APP'
          ORDER BY created_at DESC
          LIMIT $3 OFFSET $4`,
         [req.auth!.schoolId, req.auth!.userId, limit, offset]
       );
-      res.json({ notifications: rows.rows });
+      const unreadRes = await db.query<{ c: number }>(
+        `SELECT COUNT(*)::int AS c FROM notification_deliveries
+         WHERE school_id = $1 AND recipient_user_id = $2 AND channel = 'IN_APP' AND read_at IS NULL`,
+        [req.auth!.schoolId, req.auth!.userId]
+      );
+      res.json({ notifications: rows.rows, unreadCount: unreadRes.rows[0]?.c ?? 0 });
     } catch (err) {
       next(err);
     }
@@ -106,6 +112,44 @@ export function createNotificationRouter(dbProvider: () => Promise<DbClient>) {
         chapa: { configured: chapaConfigured, testMode: process.env.CHAPA_TEST_MODE !== 'false' },
       },
     });
+  });
+
+  /**
+   * POST /notifications/:id/read
+   * Mark a single in-app notification as read for the current user.
+   */
+  router.post('/:id/read', async (req, res, next) => {
+    try {
+      const db = await dbProvider();
+      await db.query(
+        `UPDATE notification_deliveries
+         SET read_at = NOW()
+         WHERE id = $1 AND school_id = $2 AND recipient_user_id = $3 AND channel = 'IN_APP' AND read_at IS NULL`,
+        [req.params.id, req.auth!.schoolId, req.auth!.userId]
+      );
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  /**
+   * POST /notifications/read-all
+   * Mark all unread in-app notifications as read for the current user.
+   */
+  router.post('/read-all', async (req, res, next) => {
+    try {
+      const db = await dbProvider();
+      const result = await db.query(
+        `UPDATE notification_deliveries
+         SET read_at = NOW()
+         WHERE school_id = $1 AND recipient_user_id = $2 AND channel = 'IN_APP' AND read_at IS NULL`,
+        [req.auth!.schoolId, req.auth!.userId]
+      );
+      res.json({ ok: true, marked: result.rowCount });
+    } catch (err) {
+      next(err);
+    }
   });
 
   return router;
