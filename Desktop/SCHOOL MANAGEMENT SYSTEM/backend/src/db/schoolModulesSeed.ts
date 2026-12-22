@@ -633,9 +633,9 @@ export async function ensureSchoolModulesSeedData(db: DbClient, schoolId: string
         await db.query(
           `INSERT INTO student_attendance_records (
              school_id, student_id, section_id, attendance_date, ethiopian_date,
-             status, remarks, recorded_by, parent_alert_sent
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-           ON CONFLICT (student_id, attendance_date) DO NOTHING`,
+             session, status, submission_status, remarks, recorded_by, parent_alert_sent
+           ) VALUES ($1, $2, $3, $4, $5, 'MORNING', $6, 'SUBMITTED', $7, $8, $9)
+           ON CONFLICT (student_id, attendance_date, session) DO NOTHING`,
           [
             schoolId,
             stu.id,
