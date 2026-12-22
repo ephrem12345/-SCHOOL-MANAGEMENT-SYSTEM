@@ -185,7 +185,7 @@ export function PortalProvider({ children }: { children: React.ReactNode }) {
   }, [refreshSession]);
 
   useEffect(() => {
-    const publicPaths = ['/login', '/recovery', '/apply', '/home', '/about', '/contact', '/access-denied'];
+    const publicPaths = ['/login', '/recovery', '/apply', '/home', '/about', '/contact', '/access-denied', '/change-password'];
     if (!loading && !user && !publicPaths.includes(pathname)) {
       router.replace('/login');
     }
