@@ -900,22 +900,23 @@ export function createPortalsRouter(dbProvider: () => Promise<DbClient>) {
   // ─────────────────────────────────────────────────────────────────────────
   router.get('/security', async (req, res, next) => {
     try {
-      const auth = (req as any).auth as { schoolId: string; userId: string; permissions: string[] };
+      const auth = req.auth!;
       if (
-        !auth.permissions.includes('portal.security_officer.view') &&
-        !auth.permissions.includes('portal.facilities.view') &&
-        !auth.permissions.includes('system.settings.manage')
+        !auth.permissions.has('portal.security_officer.view') &&
+        !auth.permissions.has('portal.facilities.view') &&
+        !auth.permissions.has('system.settings.manage')
       ) {
-        return res.status(403).json({ error: 'Access denied' });
+        res.status(403).json({ error: 'Access denied' });
+        return;
       }
 
-      const db = (req as any).db as import('../db/connection.js').DbClient;
+      const db = await dbProvider();
       const { schoolId } = auth;
 
       // KPIs
       const today = new Date().toISOString().slice(0, 10);
 
-      const [visitorsRes, incidentsRes, maintenanceRes, alertsRes] = await Promise.all([
+      const [visitorsRes, incidentsRes, maintenanceRes, alertsRes, maintenanceData, eventsData] = await Promise.all([
         db.query<{ c: string }>(
           `SELECT COUNT(*)::text AS c FROM facility_visitor_logs
            WHERE school_id = $1 AND DATE(checked_in_at) = $2`,
@@ -935,6 +936,37 @@ export function createPortalsRouter(dbProvider: () => Promise<DbClient>) {
           `SELECT COUNT(*)::text AS c FROM security_events
            WHERE school_id = $1 AND DATE(created_at) = $2`,
           [schoolId, today]
+        ),
+        db.query<{
+          id: string;
+          ticket_code: string;
+          building_area: string;
+          issue_summary: string;
+          priority: string;
+          status: string;
+          created_at: string;
+        }>(
+          `SELECT id, ticket_code, building_area, issue_summary, priority, status, created_at
+           FROM facility_maintenance_tickets
+           WHERE school_id = $1
+           ORDER BY created_at DESC
+           LIMIT 15`,
+          [schoolId]
+        ),
+        db.query<{
+          id: string;
+          event_code: string;
+          category: string;
+          severity: string;
+          summary: string;
+          created_at: string;
+        }>(
+          `SELECT id, event_code, category, severity, summary, created_at
+           FROM security_events
+           WHERE school_id = $1
+           ORDER BY created_at DESC
+           LIMIT 20`,
+          [schoolId]
         ),
       ]);
 
@@ -978,9 +1010,7 @@ export function createPortalsRouter(dbProvider: () => Promise<DbClient>) {
       const schoolRes = await db.query<{
         name: string; current_academic_year: string; current_term: string;
       }>(
-        `SELECT name,
-                COALESCE((SELECT year_label FROM academic_years WHERE school_id = $1 AND is_current = true LIMIT 1), 'N/A') AS current_academic_year,
-                COALESCE((SELECT term_name FROM academic_terms WHERE school_id = $1 AND is_current = true LIMIT 1), 'N/A') AS current_term
+        `SELECT name, current_academic_year, current_term
          FROM schools WHERE id = $1`,
         [schoolId]
       );
@@ -1007,6 +1037,8 @@ export function createPortalsRouter(dbProvider: () => Promise<DbClient>) {
         },
         recentVisitors: visitorsData.rows,
         openIncidents: incidentsData.rows,
+        maintenanceTickets: maintenanceData.rows,
+        securityEvents: eventsData.rows,
         workflows: workflowsRes.rows,
       });
     } catch (err) {
