@@ -103,7 +103,7 @@ export async function runSchoolModulesMigrations(db: DbClient): Promise<void> {
     )`,
     `CREATE INDEX IF NOT EXISTS idx_timetable_teacher_slot ON timetable_slots(academic_year, teacher_id, day_of_week, period_number)`,
 
-    // Per-student daily attendance register
+    // Per-student daily attendance register (supports Morning & Afternoon sessions + Draft/Submitted states)
     `CREATE TABLE IF NOT EXISTS student_attendance_records (
       id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
       school_id UUID NOT NULL REFERENCES schools(id),
@@ -111,16 +111,22 @@ export async function runSchoolModulesMigrations(db: DbClient): Promise<void> {
       section_id UUID NOT NULL REFERENCES sections(id) ON DELETE CASCADE,
       attendance_date DATE NOT NULL,
       ethiopian_date VARCHAR(60) NOT NULL,
+      session VARCHAR(16) NOT NULL DEFAULT 'MORNING' CHECK (session IN ('MORNING', 'AFTERNOON')),
       status VARCHAR(20) NOT NULL CHECK (status IN ('PRESENT', 'ABSENT', 'LATE', 'EXCUSED')),
+      submission_status VARCHAR(20) NOT NULL DEFAULT 'SUBMITTED' CHECK (submission_status IN ('DRAFT', 'SUBMITTED')),
       remarks TEXT,
       recorded_by UUID NOT NULL REFERENCES users(id),
       client_sync_id VARCHAR(80),
       conflict_flagged BOOLEAN NOT NULL DEFAULT false,
       parent_alert_sent BOOLEAN NOT NULL DEFAULT false,
       recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      UNIQUE(student_id, attendance_date)
+      UNIQUE(student_id, attendance_date, session)
     )`,
-    `CREATE INDEX IF NOT EXISTS idx_stu_att_section_date ON student_attendance_records(section_id, attendance_date)`,
+    `ALTER TABLE student_attendance_records ADD COLUMN IF NOT EXISTS session VARCHAR(16) NOT NULL DEFAULT 'MORNING'`,
+    `ALTER TABLE student_attendance_records ADD COLUMN IF NOT EXISTS submission_status VARCHAR(20) NOT NULL DEFAULT 'SUBMITTED'`,
+    `ALTER TABLE student_attendance_records DROP CONSTRAINT IF EXISTS student_attendance_records_student_id_attendance_date_key`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_stu_att_student_date_session ON student_attendance_records(student_id, attendance_date, session)`,
+    `CREATE INDEX IF NOT EXISTS idx_stu_att_section_date ON student_attendance_records(section_id, attendance_date, session)`,
 
     // Gradebook continuous assessments & marks
     `CREATE TABLE IF NOT EXISTS gradebook_assessments (
