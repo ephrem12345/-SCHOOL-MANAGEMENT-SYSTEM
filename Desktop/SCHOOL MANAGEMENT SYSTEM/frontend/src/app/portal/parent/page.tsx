@@ -36,13 +36,26 @@ interface ParentPortalData {
 }
 
 export default function ParentPortalPage() {
-  const { calendarMode, language } = usePortal();
+  const { calendarMode, language, hasPermission, user } = usePortal();
   const { t } = useTranslation('operations');
   const [selectedStudentId, setSelectedStudentId] = useState('');
   const [data, setData] = useState<ParentPortalData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+
+  const canAccess = hasPermission('portal.parent.view') || user?.roleCode === 'PARENT';
+
+  if (!canAccess) {
+    return (
+      <div className="flex items-center justify-center min-h-[40vh] text-center px-4">
+        <div>
+          <p className="text-lg font-semibold text-slate-700">Access Denied</p>
+          <p className="text-sm text-slate-500 mt-1">This portal is for parents only.</p>
+        </div>
+      </div>
+    );
+  }
 
   // Proof of Payment form
   const [proofInvoiceId, setProofInvoiceId] = useState('');
@@ -255,6 +268,21 @@ export default function ParentPortalPage() {
               {/* Report Cards */}
               <div className="executive-card p-6 space-y-3">
                 <h2 className="text-base font-bold text-slate-900">{t('parPublishedReports')}</h2>
+
+                {/* Semester component marks */}
+                {data.selectedChild && (() => {
+                  const childId = data.selectedChild!.id;
+                  return (
+                    <ChildSemesterResults
+                      studentId={childId}
+                      studentName={data.selectedChild!.full_name}
+                      studentCode={data.selectedChild!.student_code}
+                      gradeName={data.selectedChild!.grade_name}
+                      sectionName={data.selectedChild!.section_name}
+                    />
+                  );
+                })()}
+
                 {data.reportCards.length === 0 ? (
                   <EmptyState message={t('parNoReports')} />
                 ) : (
@@ -398,5 +426,96 @@ export default function ParentPortalPage() {
         )}
       </div>
     </PortalShell>
+  );
+}
+
+// ─── Child Semester Results (parent view) ────────────────────────────────────
+
+interface SemResult {
+  semester: string; exam_type: string; academic_year: string;
+  subject_name: string; subject_code: string;
+  classwork: string | null; homework: string | null; quiz: string | null;
+  test: string | null; midterm: string | null; total: string | null;
+}
+
+function ChildSemesterResults({
+  studentId, studentName, studentCode, gradeName, sectionName,
+}: {
+  studentId: string; studentName: string; studentCode: string;
+  gradeName: string; sectionName: string;
+}) {
+  const [results, setResults] = useState<SemResult[]>([]);
+  const [loaded, setLoaded] = useState(false);
+
+  useEffect(() => {
+    if (!studentId) return;
+    apiFetch<{ results: SemResult[] }>(`/academics/semester-marks/student/${studentId}`)
+      .then((r) => { setResults(r.results); setLoaded(true); })
+      .catch(() => setLoaded(true));
+  }, [studentId]);
+
+  if (!loaded || results.length === 0) return null;
+
+  // Group by semester
+  const groups = new Map<string, SemResult[]>();
+  for (const r of results) {
+    const key = `${r.academic_year} — ${r.semester} (${r.exam_type})`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key)!.push(r);
+  }
+
+  return (
+    <div className="space-y-3">
+      {Array.from(groups.entries()).map(([groupKey, rows]) => {
+        const avg = rows.reduce((s, r) => s + parseFloat(r.total ?? '0'), 0) / rows.length;
+        return (
+          <div key={groupKey} className="rounded-xl border border-indigo-100 bg-indigo-50/40 overflow-hidden">
+            <div className="px-4 py-2.5 bg-indigo-600 text-white flex items-center justify-between gap-2 flex-wrap">
+              <div>
+                <div className="font-bold text-sm">My Child's Academic Results</div>
+                <div className="text-[11px] text-indigo-200">
+                  {studentName} · {studentCode} · Grade: {gradeName}, Section: {sectionName}
+                </div>
+              </div>
+              <div className="text-xs text-indigo-200">{rows[0]?.academic_year}</div>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="bg-white/60 text-slate-500">
+                  <tr>
+                    <th className="px-3 py-2 text-left">Subject</th>
+                    <th className="px-3 py-2 text-center">First Sem</th>
+                    <th className="px-3 py-2 text-center">Second Sem</th>
+                    <th className="px-3 py-2 text-center font-bold text-slate-700">Annual Avg</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-indigo-100">
+                  {rows.map((r) => {
+                    const total = parseFloat(r.total ?? '0');
+                    return (
+                      <tr key={r.subject_name} className="bg-white/50">
+                        <td className="px-3 py-2 font-medium text-slate-900">{r.subject_name}</td>
+                        <td className="px-3 py-2 text-center font-mono">{r.semester === 'First Semester' ? r.total ?? '—' : '—'}</td>
+                        <td className="px-3 py-2 text-center font-mono">{r.semester === 'Second Semester' ? r.total ?? '—' : '—'}</td>
+                        <td className="px-3 py-2 text-center font-bold text-indigo-700">{r.total ?? '—'}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            <div className="px-4 py-3 flex items-center justify-between gap-2 bg-white/60 border-t border-indigo-100">
+              <div className={`text-xs font-bold ${avg >= 85 ? 'text-emerald-700' : avg >= 65 ? 'text-blue-700' : 'text-amber-700'}`}>
+                Your child's results are available. ✓
+              </div>
+              <button type="button" className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-700 bg-white border border-indigo-200 px-3 py-1.5 rounded-lg hover:bg-indigo-50">
+                <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z" /></svg>
+                Print
+              </button>
+            </div>
+          </div>
+        );
+      })}
+    </div>
   );
 }
