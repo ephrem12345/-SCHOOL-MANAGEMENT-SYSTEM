@@ -27,6 +27,23 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * Global must-change-password interceptor.
+ * When any authenticated request returns MUST_CHANGE_PASSWORD the browser
+ * is redirected to /change-password so the user completes the mandatory change.
+ * This avoids every individual page needing to handle the code.
+ */
+function handleGlobalErrorCodes(error: ApiError): void {
+  if (
+    error.code === 'MUST_CHANGE_PASSWORD' &&
+    typeof window !== 'undefined' &&
+    !window.location.pathname.includes('/change-password') &&
+    !window.location.pathname.includes('/logout')
+  ) {
+    window.location.replace('/change-password');
+  }
+}
+
 export async function apiFetch<T>(
   path: string,
   options: RequestInit = {}
@@ -59,12 +76,14 @@ export async function apiFetch<T>(
       // non-json error
     }
     const localizedMsg = translateApiError(body.code, body.error);
-    throw new ApiError(
+    const err = new ApiError(
       res.status,
       body.code || 'API_ERROR',
       localizedMsg || `Request failed with status ${res.status}`,
       body.details
     );
+    handleGlobalErrorCodes(err);
+    throw err;
   }
 
   return (await res.json()) as T;
