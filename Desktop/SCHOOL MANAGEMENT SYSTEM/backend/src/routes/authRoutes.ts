@@ -400,5 +400,126 @@ export function createAuthRouter(dbProvider: () => Promise<DbClient>) {
     });
   });
 
+  /**
+   * POST /auth/change-password
+   * Mandatory first-login password change.
+   * Accepts a valid session (even one with must_change_password=true) so the user
+   * is never locked out. After success, clears the flag and audits the change.
+   */
+  const changePasswordSchema = z.object({
+    currentPassword: z.string().min(1),
+    newPassword: z.string().min(10).max(128),
+  });
+
+  router.post('/change-password', requireSession, async (req, res, next) => {
+    try {
+      const parsed = changePasswordSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Provide currentPassword and newPassword (min 10 chars).' });
+        return;
+      }
+      const db = await dbProvider();
+      const auth = req.auth!;
+      const meta = getClientMeta(req);
+
+      // Load current hash & identity
+      const userRow = await db.query<{
+        username: string;
+        email: string;
+        full_name: string;
+        password_hash: string;
+        must_change_password: boolean;
+      }>(
+        `SELECT username, email, full_name, password_hash, must_change_password FROM users WHERE id = $1`,
+        [auth.userId]
+      );
+      const user = userRow.rows[0];
+      if (!user) {
+        res.status(404).json({ error: 'User not found.' });
+        return;
+      }
+
+      // Verify current password (verifyPassword expects (hash, plaintext))
+      const { verifyPassword, hashPassword } = await import('../security/passwordPolicy.js');
+      const valid = await verifyPassword(user.password_hash, parsed.data.currentPassword);
+      if (!valid) {
+        res.status(401).json({ error: 'Current password is incorrect.' });
+        return;
+      }
+
+      // Prevent reusing current password
+      if (await verifyPassword(user.password_hash, parsed.data.newPassword)) {
+        res.status(409).json({ error: 'New password cannot be the same as your current password.' });
+        return;
+      }
+
+      // Enforce character diversity (at least 3 of: uppercase, lowercase, number, symbol)
+      let classes = 0;
+      if (/[a-z]/.test(parsed.data.newPassword)) classes++;
+      if (/[A-Z]/.test(parsed.data.newPassword)) classes++;
+      if (/[0-9]/.test(parsed.data.newPassword)) classes++;
+      if (/[^a-zA-Z0-9]/.test(parsed.data.newPassword)) classes++;
+      if (classes < 3) {
+        res.status(400).json({
+          error: 'Password must include at least 3 of: uppercase letters, lowercase letters, numbers, and symbols.',
+        });
+        return;
+      }
+
+      // Check password history (last 5)
+      const history = await db.query<{ password_hash: string }>(
+        `SELECT password_hash FROM password_history WHERE user_id = $1 ORDER BY changed_at DESC LIMIT 5`,
+        [auth.userId]
+      );
+      for (const h of history.rows) {
+        const reused = await verifyPassword(h.password_hash, parsed.data.newPassword);
+        if (reused) {
+          res.status(409).json({ error: 'You cannot reuse a recent password.' });
+          return;
+        }
+      }
+
+      const newHash = await hashPassword(parsed.data.newPassword);
+      await db.withTransaction(async (tx) => {
+        await tx.query(
+          `UPDATE users
+           SET password_hash = $1, password_changed_at = NOW(), must_change_password = FALSE, updated_at = NOW()
+           WHERE id = $2`,
+          [newHash, auth.userId]
+        );
+        await tx.query(
+          `INSERT INTO password_history (user_id, password_hash) VALUES ($1, $2)`,
+          [auth.userId, newHash]
+        );
+        if (req.sessionInfo?.sessionId) {
+          await tx.query(
+            `UPDATE sessions
+             SET revoked_at = NOW(), revoke_reason = 'PASSWORD_CHANGED'
+             WHERE user_id = $1 AND id <> $2 AND revoked_at IS NULL`,
+            [auth.userId, req.sessionInfo.sessionId]
+          );
+        }
+      });
+
+      await appendAuditLog(db, {
+        schoolId: auth.schoolId,
+        actorId: auth.userId,
+        actorUsername: auth.username,
+        actorRole: auth.roleCode,
+        action: 'PASSWORD_CHANGED',
+        resourceType: 'users',
+        resourceId: auth.userId,
+        outcome: 'SUCCESS',
+        classification: 'INTERNAL',
+        ipAddress: meta.ipAddress,
+        userAgent: meta.userAgent,
+      });
+
+      res.json({ ok: true, message: 'Password changed successfully.' });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   return router;
 }
