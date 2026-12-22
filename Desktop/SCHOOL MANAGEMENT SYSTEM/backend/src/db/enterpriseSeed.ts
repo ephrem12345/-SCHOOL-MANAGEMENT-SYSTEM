@@ -232,6 +232,7 @@ const ROLE_PERMISSION_GRANTS: Record<string, string[]> = {
     'hr.records.manage',
     'hr_overview.view',
     'workflows.use',
+    'messaging.use',
   ],
   PROCUREMENT_OFFICER: [
     'portal.procurement.view',
