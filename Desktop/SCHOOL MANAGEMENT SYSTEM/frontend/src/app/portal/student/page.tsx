@@ -73,20 +73,38 @@ interface StudentPortalData {
 }
 
 export default function StudentPortalPage() {
-  const { calendarMode, language } = usePortal();
+  const { calendarMode, language, hasPermission, user } = usePortal();
   const { t } = useTranslation('academic');
   const [data, setData] = useState<StudentPortalData | null>(null);
   const [tab, setTab] = useState<'overview' | 'assignments' | 'results' | 'fees'>('overview');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [semesterResults, setSemesterResults] = useState<Array<{
+    semester: string; exam_type: string; academic_year: string;
+    subject_name: string; subject_code: string;
+    classwork: string | null; homework: string | null; quiz: string | null;
+    test: string | null; midterm: string | null; total: string | null;
+  }>>([]);
   const [notice, setNotice] = useState('');
   const [subText, setSubText] = useState<Record<string, string>>({});
+
+  const canAccess = hasPermission('portal.student.view') || user?.roleCode === 'STUDENT';
 
   const load = useCallback(async () => {
     setLoading(true);
     setError('');
     try {
-      setData(await apiFetch<StudentPortalData>('/portals/student'));
+      const portalData = await apiFetch<StudentPortalData>('/portals/student');
+      setData(portalData);
+      // Also load semester marks if student id is known
+      if (portalData.student?.id) {
+        try {
+          const semRes = await apiFetch<{ results: typeof semesterResults }>(
+            `/academics/semester-marks/student/${portalData.student.id}`
+          );
+          setSemesterResults(semRes.results);
+        } catch { /* non-critical — no approved marks yet */ }
+      }
     } catch (err) {
       setError(err instanceof ApiError ? err.message : t('common:loadFailed'));
     } finally {
@@ -95,9 +113,20 @@ export default function StudentPortalPage() {
   }, [t]);
 
   useEffect(() => {
-    load();
-  }, [load]);
+    if (canAccess) load();
+    else setLoading(false);
+  }, [canAccess, load]);
 
+  if (!canAccess) {
+    return (
+      <div className="flex items-center justify-center min-h-[40vh] text-center px-4">
+        <div>
+          <p className="text-lg font-semibold text-slate-700">Access Denied</p>
+          <p className="text-sm text-slate-500 mt-1">This portal is for students only.</p>
+        </div>
+      </div>
+    );
+  }
   const submitWork = async (assignmentId: string) => {
     const text = (subText[assignmentId] || '').trim();
     if (text.length < 3) return;
@@ -298,6 +327,88 @@ export default function StudentPortalPage() {
 
             {tab === 'results' && (
               <div className="space-y-4">
+                {/* Semester component marks */}
+                {semesterResults.length > 0 && (() => {
+                  // Group by semester + exam_type
+                  const groups = new Map<string, typeof semesterResults>();
+                  for (const r of semesterResults) {
+                    const key = `${r.academic_year} — ${r.semester} (${r.exam_type})`;
+                    if (!groups.has(key)) groups.set(key, []);
+                    groups.get(key)!.push(r);
+                  }
+                  return Array.from(groups.entries()).map(([groupKey, rows]) => (
+                    <div key={groupKey} className="executive-card p-6 space-y-4">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                          <svg className="w-5 h-5 text-indigo-600" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 17v-2m3 2v-4m3 4v-6M5 20h14a2 2 0 002-2V6a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"/></svg>
+                          My Academic Results
+                        </h3>
+                        <div className="text-xs text-slate-500">
+                          {data?.student.full_name} &nbsp;|&nbsp; ID: {data?.student.student_code} &nbsp;|&nbsp; Grade: {data?.student.grade_name}, Section: {data?.student.section_name} &nbsp;|&nbsp; Academic Year: {rows[0]?.academic_year}
+                        </div>
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-sm">
+                          <thead className="bg-slate-50 text-xs text-slate-500">
+                            <tr>
+                              <th className="px-4 py-2 text-left">Subject</th>
+                              <th className="px-3 py-2 text-center">Classwork<br/><span className="text-slate-400">(20%)</span></th>
+                              <th className="px-3 py-2 text-center">Homework<br/><span className="text-slate-400">(10%)</span></th>
+                              <th className="px-3 py-2 text-center">Quiz<br/><span className="text-slate-400">(10%)</span></th>
+                              <th className="px-3 py-2 text-center">Test<br/><span className="text-slate-400">(20%)</span></th>
+                              <th className="px-3 py-2 text-center">Midterm<br/><span className="text-slate-400">(40%)</span></th>
+                              <th className="px-3 py-2 text-center font-bold text-slate-700">Total</th>
+                              <th className="px-3 py-2 text-center">Annual Avg</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {rows.map((r) => {
+                              const total = parseFloat(r.total ?? '0');
+                              return (
+                                <tr key={r.subject_name} className="hover:bg-slate-50">
+                                  <td className="px-4 py-2.5 font-medium text-slate-900">{r.subject_name}</td>
+                                  <td className="px-3 py-2.5 text-center font-mono text-slate-700">{r.classwork ?? '—'}</td>
+                                  <td className="px-3 py-2.5 text-center font-mono text-slate-700">{r.homework ?? '—'}</td>
+                                  <td className="px-3 py-2.5 text-center font-mono text-slate-700">{r.quiz ?? '—'}</td>
+                                  <td className="px-3 py-2.5 text-center font-mono text-slate-700">{r.test ?? '—'}</td>
+                                  <td className="px-3 py-2.5 text-center font-mono text-slate-700">{r.midterm ?? '—'}</td>
+                                  <td className="px-3 py-2.5 text-center">
+                                    <span className={`font-bold ${total >= 85 ? 'text-emerald-600' : total >= 65 ? 'text-blue-600' : 'text-amber-600'}`}>
+                                      {r.total ?? '—'}
+                                    </span>
+                                  </td>
+                                  <td className="px-3 py-2.5 text-center text-slate-500">—</td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                      {/* Performance summary */}
+                      {rows.length > 0 && (() => {
+                        const avg = rows.reduce((s, r) => s + parseFloat(r.total ?? '0'), 0) / rows.length;
+                        const perf = avg >= 85 ? 'Excellent' : avg >= 75 ? 'Very Good' : avg >= 65 ? 'Good' : 'Needs Improvement';
+                        return (
+                          <div className={`rounded-xl p-4 text-center border ${avg >= 85 ? 'bg-emerald-50 border-emerald-200' : avg >= 65 ? 'bg-blue-50 border-blue-200' : 'bg-amber-50 border-amber-200'}`}>
+                            <div className={`text-lg font-bold ${avg >= 85 ? 'text-emerald-700' : avg >= 65 ? 'text-blue-700' : 'text-amber-700'}`}>
+                              🏆 Your Performance: {perf}
+                            </div>
+                            <div className="text-sm text-slate-600 mt-1">Annual Average: {avg.toFixed(0)} / 100</div>
+                          </div>
+                        );
+                      })()}
+                      <button
+                        type="button"
+                        className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 text-white text-sm font-semibold hover:bg-indigo-700"
+                      >
+                        <FileDown className="w-4 h-4" /> Download My Report Card
+                      </button>
+                    </div>
+                  ));
+                })()}
+
+                {/* Official report cards */}
+                {/* Official report cards */}
                 {data.reportCards.map((rc) => (
                   <div key={rc.id} className="executive-card p-6 space-y-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
