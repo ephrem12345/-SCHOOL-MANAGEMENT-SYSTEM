@@ -7,6 +7,8 @@ import { env } from '../config/env.js';
 import { runSchoolModulesMigrations } from './schoolModulesSchema.js';
 import { runEnterpriseMigrations, runI18nMigrations } from './enterpriseSchema.js';
 import { runPhase2Migrations } from './phase2Schema.js';
+import { runWave1Migrations } from './wave1Schema.js';
+import { runWave2Migrations } from './wave2Schema.js';
 
 export interface QueryResult<T extends QueryResultRow = Record<string, unknown>> {
   rows: T[];
@@ -251,6 +253,8 @@ export async function runMigrations(db: DbClient): Promise<void> {
   await runEnterpriseMigrations(db);
   await runI18nMigrations(db);
   await runPhase2Migrations(db);
+  await runWave1Migrations(db);
+  await runWave2Migrations(db);
 
   // Create non-superuser RLS enforcement role when supported
   await db.exec(`
