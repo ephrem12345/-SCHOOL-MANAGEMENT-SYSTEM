@@ -869,6 +869,11 @@ export function createAcademicsRouter(dbProvider: () => Promise<DbClient>) {
       const { sectionId, attendanceDate, entries, clientSyncId, submissionStatus } = parsed.data;
       const session = normalizeAttSession(parsed.data.session);
 
+      if (auth.roleCode === 'DIRECTOR') {
+        res.status(403).json({ error: 'Directors have oversight view only and cannot modify teacher attendance registers' });
+        return;
+      }
+
       const allowed = await canTeacherManageClass(db, auth, sectionId, null, req);
       if (!allowed) {
         res.status(403).json({ error: 'Not authorized to submit attendance for this section' });
