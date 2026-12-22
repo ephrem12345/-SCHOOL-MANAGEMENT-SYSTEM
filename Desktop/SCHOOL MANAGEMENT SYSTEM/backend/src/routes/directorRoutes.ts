@@ -814,5 +814,190 @@ export function createDirectorRouter(dbProvider: () => Promise<DbClient>) {
     }
   });
 
+  // ---- DIRECTOR PORTAL OVERVIEW (portal.director.view) ----
+  router.get('/overview-portal', requirePermission('portal.director.view'), async (req, res, next) => {
+    try {
+      const db = await dbProvider();
+      const auth = req.auth!;
+      const sid = auth.schoolId;
+
+      const [school, kpis, announcements, approvals, depts, alerts] = await Promise.all([
+        db.query<{ name: string; current_academic_year: string; current_term: string }>(
+          `SELECT name, current_academic_year, current_term FROM schools WHERE id = $1`,
+          [sid]
+        ),
+        db.query<{
+          total_students: string; total_staff: string; attendance_today: string;
+          pass_rate: string; pending_approvals: string; open_alerts: string;
+          budget_util: string; active_ann: string;
+        }>(
+          `SELECT
+            (SELECT COUNT(*)::text FROM students WHERE school_id = $1 AND enrollment_status = 'ENROLLED') AS total_students,
+            (SELECT COUNT(*)::text FROM teachers_staff WHERE school_id = $1 AND status = 'ACTIVE') AS total_staff,
+            COALESCE((SELECT ROUND(100.0 * COUNT(*) FILTER (WHERE status = 'PRESENT') / NULLIF(COUNT(*), 0), 1)::text
+              FROM student_attendance_records WHERE school_id = $1 AND attendance_date = CURRENT_DATE), '0') AS attendance_today,
+            COALESCE((SELECT ROUND(AVG(avg_score), 1)::text FROM grades WHERE school_id = $1), '0') AS pass_rate,
+            (SELECT COUNT(*)::text FROM approval_requests WHERE school_id = $1 AND status = 'PENDING') AS pending_approvals,
+            (SELECT COUNT(*)::text FROM security_alerts WHERE school_id = $1 AND acknowledged_at IS NULL) AS open_alerts,
+            COALESCE((SELECT ROUND(100.0 * SUM(budget_utilized_etb) / NULLIF(SUM(budget_allocated_etb), 0), 1)::text
+              FROM departments WHERE school_id = $1), '0') AS budget_util,
+            (SELECT COUNT(*)::text FROM announcements WHERE school_id = $1 AND status = 'PUBLISHED') AS active_ann`,
+          [sid]
+        ),
+        db.query<{ id: string; title: string; priority: string; created_at: string }>(
+          `SELECT id, title, priority, created_at FROM announcements WHERE school_id = $1 AND status = 'PUBLISHED' ORDER BY created_at DESC LIMIT 5`,
+          [sid]
+        ),
+        db.query<{ id: string; request_code: string; request_type: string; title: string; status: string }>(
+          `SELECT id, request_code, request_type, title, status FROM approval_requests WHERE school_id = $1 AND status = 'PENDING' ORDER BY submitted_at DESC LIMIT 6`,
+          [sid]
+        ),
+        db.query<{ code: string; name: string; staff_count: number; performance_score: string }>(
+          `SELECT code, name, staff_count, performance_score::text FROM departments WHERE school_id = $1 ORDER BY performance_score DESC LIMIT 6`,
+          [sid]
+        ),
+        db.query<{ id: string; alert_type: string; severity: string; created_at: string; summary: string }>(
+          `SELECT id, alert_type, severity, created_at, title AS summary
+           FROM security_alerts WHERE school_id = $1 AND acknowledged_at IS NULL
+           ORDER BY created_at DESC LIMIT 5`,
+          [sid]
+        ),
+      ]);
+
+      const k = kpis.rows[0];
+      const { ethiopian, timeAddis } = formatAddisAbabaTimestamp(new Date());
+
+      res.json({
+        serverTime: { ethiopian, timeAddis, gregorian: new Date().toISOString() },
+        school: {
+          name: school.rows[0]?.name ?? '',
+          currentAcademicYear: school.rows[0]?.current_academic_year ?? '',
+          currentTerm: school.rows[0]?.current_term ?? '',
+        },
+        kpis: {
+          totalStudents: Number(k?.total_students ?? 0),
+          totalStaff: Number(k?.total_staff ?? 0),
+          attendanceRateToday: k?.attendance_today ?? '0',
+          passRateLastTerm: k?.pass_rate ?? '0',
+          pendingApprovals: Number(k?.pending_approvals ?? 0),
+          openSecurityAlerts: Number(k?.open_alerts ?? 0),
+          budgetUtilizationPct: k?.budget_util ?? '0',
+          activeAnnouncements: Number(k?.active_ann ?? 0),
+        },
+        recentAnnouncements: announcements.rows,
+        pendingApprovals: approvals.rows,
+        departmentSummary: depts.rows,
+        securityAlerts: alerts.rows,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ---- VICE DIRECTOR PORTAL OVERVIEW (portal.vice_director.view) ----
+  router.get('/vice-overview', requirePermission('portal.vice_director.view'), async (req, res, next) => {
+    try {
+      const db = await dbProvider();
+      const auth = req.auth!;
+      const sid = auth.schoolId;
+
+      const [school, studentCount, staffAtt, studentAtt, pendApprovals, examCount, disciplineCount,
+             staffAttRows, examRows, approvalRows, incidentRows, gradeRows] = await Promise.all([
+        db.query<{ name: string; current_academic_year: string; current_term: string }>(
+          `SELECT name, current_academic_year, current_term FROM schools WHERE id = $1`,
+          [sid]
+        ),
+        db.query<{ c: string }>(
+          `SELECT COUNT(*)::text AS c FROM students WHERE school_id = $1 AND enrollment_status = 'ENROLLED'`,
+          [sid]
+        ),
+        db.query<{ rate: string }>(
+          `SELECT COALESCE(ROUND(100.0 * COUNT(*) FILTER (WHERE status = 'PRESENT') / NULLIF(COUNT(*), 0), 1), 0)::text AS rate
+           FROM staff_attendance_records WHERE school_id = $1 AND attendance_date = CURRENT_DATE`,
+          [sid]
+        ),
+        db.query<{ rate: string }>(
+          `SELECT COALESCE(ROUND(100.0 * COUNT(*) FILTER (WHERE status = 'PRESENT') / NULLIF(COUNT(*), 0), 1), 0)::text AS rate
+           FROM student_attendance_records WHERE school_id = $1 AND attendance_date = CURRENT_DATE`,
+          [sid]
+        ),
+        db.query<{ c: string }>(
+          `SELECT COUNT(*)::text AS c FROM approval_requests WHERE school_id = $1 AND status = 'PENDING'`,
+          [sid]
+        ),
+        db.query<{ c: string }>(
+          `SELECT COUNT(*)::text AS c FROM examinations WHERE school_id = $1 AND scheduled_date >= CURRENT_DATE`,
+          [sid]
+        ),
+        db.query<{ c: string }>(
+          `SELECT COUNT(*)::text AS c FROM discipline_incidents WHERE school_id = $1`,
+          [sid]
+        ),
+        db.query<{ id: string; full_name: string; date: string; status: string; department_name: string }>(
+          `SELECT sa.id, ts.full_name, sa.attendance_date::text AS date, sa.status,
+                  COALESCE(d.name, 'General') AS department_name
+           FROM staff_attendance_records sa
+           JOIN teachers_staff ts ON ts.id = sa.staff_id
+           LEFT JOIN departments d ON d.id = ts.department_id
+           WHERE sa.school_id = $1 AND sa.attendance_date = CURRENT_DATE
+           ORDER BY sa.status, ts.full_name LIMIT 10`,
+          [sid]
+        ),
+        db.query<{ id: string; title: string; exam_date: string; grade_name: string; subject_name: string; room_code: string }>(
+          `SELECT e.id, e.title, e.scheduled_date::text AS exam_date, g.name AS grade_name,
+                  COALESCE(s.name, '') AS subject_name, COALESCE(era.room_code, 'TBD') AS room_code
+           FROM examinations e
+           JOIN grades g ON g.id = e.grade_id
+           LEFT JOIN subjects s ON s.id = e.subject_id
+           LEFT JOIN exam_room_allocations era ON era.examination_id = e.id
+           WHERE e.school_id = $1 AND e.scheduled_date >= CURRENT_DATE
+           ORDER BY e.scheduled_date LIMIT 6`,
+          [sid]
+        ),
+        db.query<{ id: string; request_code: string; title: string; request_type: string; status: string }>(
+          `SELECT id, request_code, title, request_type, status FROM approval_requests
+           WHERE school_id = $1 AND status = 'PENDING' ORDER BY submitted_at DESC LIMIT 5`,
+          [sid]
+        ),
+        db.query<{ id: string; incident_code: string; category: string; severity: string; created_at: string }>(
+          `SELECT id, incident_code, category, severity, created_at FROM discipline_incidents
+           WHERE school_id = $1 ORDER BY created_at DESC LIMIT 5`,
+          [sid]
+        ),
+        db.query<{ level: number; name: string; avg_score: string; target_pass_rate: string; sections_count: number }>(
+          `SELECT level, name, avg_score::text, target_pass_rate::text, sections_count
+           FROM grades WHERE school_id = $1 ORDER BY level`,
+          [sid]
+        ),
+      ]);
+
+      const { ethiopian } = formatAddisAbabaTimestamp(new Date());
+
+      res.json({
+        serverTime: { ethiopian },
+        school: {
+          name: school.rows[0]?.name ?? '',
+          currentAcademicYear: school.rows[0]?.current_academic_year ?? '',
+          currentTerm: school.rows[0]?.current_term ?? '',
+        },
+        kpis: {
+          totalStudents: Number(studentCount.rows[0]?.c ?? 0),
+          staffAttendanceToday: staffAtt.rows[0]?.rate ?? '0',
+          studentAttendanceToday: studentAtt.rows[0]?.rate ?? '0',
+          pendingApprovals: Number(pendApprovals.rows[0]?.c ?? 0),
+          upcomingExams: Number(examCount.rows[0]?.c ?? 0),
+          openDisciplineIncidents: Number(disciplineCount.rows[0]?.c ?? 0),
+        },
+        staffAttendanceSummary: staffAttRows.rows,
+        upcomingExams: examRows.rows,
+        pendingApprovals: approvalRows.rows,
+        disciplineIncidents: incidentRows.rows,
+        gradePerformance: gradeRows.rows,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   return router;
 }
