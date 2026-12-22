@@ -716,5 +716,303 @@ export function createPortalsRouter(dbProvider: () => Promise<DbClient>) {
     }
   });
 
+  /**
+   * POST /portals/messages/reply
+   * Reply to an existing message thread. The reply inherits the parent's
+   * recipient/sender relationship and sets parent_message_id.
+   * Authorization: same messaging.use permission; sender must be one of the
+   * original thread participants.
+   */
+  router.post('/messages/reply', requirePermission('messaging.use'), async (req, res, next) => {
+    try {
+      const replySchema = z.object({
+        parentMessageId: z.string().uuid(),
+        body: z.string().trim().min(2).max(2000),
+      });
+      const parsed = replySchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Provide parentMessageId (UUID) and body.' });
+        return;
+      }
+      const db = await dbProvider();
+      const auth = req.auth!;
+
+      // Load the parent message — verify it belongs to this school and this user is a participant
+      const parentRes = await db.query<{
+        id: string;
+        school_id: string;
+        sender_user_id: string;
+        recipient_user_id: string;
+        related_student_id: string | null;
+        subject: string;
+      }>(
+        `SELECT id, school_id, sender_user_id, recipient_user_id, related_student_id, subject
+         FROM direct_messages WHERE id = $1 AND school_id = $2`,
+        [parsed.data.parentMessageId, auth.schoolId]
+      );
+      const parent = parentRes.rows[0];
+      if (!parent) {
+        res.status(404).json({ error: 'Parent message not found.' });
+        return;
+      }
+      const isParticipant =
+        parent.sender_user_id === auth.userId || parent.recipient_user_id === auth.userId;
+      if (!isParticipant) {
+        res.status(403).json({ error: 'You are not a participant in this message thread.' });
+        return;
+      }
+
+      // The reply's recipient is whichever side is not the sender
+      const replyRecipientId =
+        parent.sender_user_id === auth.userId
+          ? parent.recipient_user_id
+          : parent.sender_user_id;
+
+      const ins = await db.query<{ id: string }>(
+        `INSERT INTO direct_messages
+           (school_id, sender_user_id, recipient_user_id, related_student_id,
+            subject, body, parent_message_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+        [
+          auth.schoolId,
+          auth.userId,
+          replyRecipientId,
+          parent.related_student_id,
+          `Re: ${parent.subject}`,
+          parsed.data.body,
+          parent.id,
+        ]
+      );
+
+      await appendAuditLog(db, {
+        schoolId: auth.schoolId,
+        actorId: auth.userId,
+        actorUsername: auth.username,
+        actorRole: auth.roleCode,
+        action: 'MESSAGE_REPLY_SENT',
+        resourceType: 'direct_messages',
+        resourceId: ins.rows[0]!.id,
+        outcome: 'SUCCESS',
+        classification: 'INTERNAL',
+        ipAddress: getClientMeta(req).ipAddress,
+        userAgent: getClientMeta(req).userAgent,
+      });
+
+      res.status(201).json({ ok: true, id: ins.rows[0]!.id });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  /**
+   * GET /portals/messages/:id/thread
+   * Returns all messages in a thread (the root message + its replies),
+   * ordered oldest-first. Only accessible to participants of the thread.
+   */
+  router.get('/messages/:id/thread', requirePermission('messaging.use'), async (req, res, next) => {
+    try {
+      const db = await dbProvider();
+      const auth = req.auth!;
+      const messageId = req.params.id;
+
+      // Find root message (walk up to parent if this is a reply)
+      const rootRes = await db.query<{ id: string; parent_message_id: string | null; sender_user_id: string; recipient_user_id: string }>(
+        `SELECT id, parent_message_id, sender_user_id, recipient_user_id
+         FROM direct_messages WHERE id = $1 AND school_id = $2`,
+        [messageId, auth.schoolId]
+      );
+      const msg = rootRes.rows[0];
+      if (!msg) {
+        res.status(404).json({ error: 'Message not found.' });
+        return;
+      }
+
+      // Resolve the root
+      let rootId = msg.parent_message_id ?? msg.id;
+      if (msg.parent_message_id) {
+        const rr = await db.query<{ id: string; sender_user_id: string; recipient_user_id: string }>(
+          `SELECT id, sender_user_id, recipient_user_id FROM direct_messages WHERE id = $1 AND school_id = $2`,
+          [msg.parent_message_id, auth.schoolId]
+        );
+        if (rr.rows[0]) rootId = rr.rows[0].id;
+      }
+
+      // Verify participant at root level
+      const rootPartRes = await db.query<{ sender_user_id: string; recipient_user_id: string }>(
+        `SELECT sender_user_id, recipient_user_id FROM direct_messages WHERE id = $1`,
+        [rootId]
+      );
+      const root = rootPartRes.rows[0];
+      if (!root || (root.sender_user_id !== auth.userId && root.recipient_user_id !== auth.userId)) {
+        res.status(403).json({ error: 'You are not a participant in this thread.' });
+        return;
+      }
+
+      const threadRes = await db.query(
+        `SELECT dm.id, dm.subject, dm.body, dm.created_at, dm.read_at, dm.parent_message_id,
+                su.id AS sender_id, su.full_name AS sender_name, sr.code AS sender_role
+         FROM direct_messages dm
+         JOIN users su ON su.id = dm.sender_user_id
+         JOIN roles sr ON sr.id = su.role_id
+         WHERE dm.school_id = $1
+           AND (dm.id = $2 OR dm.parent_message_id = $2)
+         ORDER BY dm.created_at ASC`,
+        [auth.schoolId, rootId]
+      );
+
+      // Mark unread messages in thread as read
+      await db.query(
+        `UPDATE direct_messages SET read_at = NOW()
+         WHERE school_id = $1 AND recipient_user_id = $2
+           AND read_at IS NULL
+           AND (id = $3 OR parent_message_id = $3)`,
+        [auth.schoolId, auth.userId, rootId]
+      );
+
+      res.json({ thread: threadRes.rows, rootId });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  /**
+   * POST /portals/messages/:id/read
+   * Mark a single message as read.
+   */
+  router.post('/messages/:id/read', requirePermission('messaging.use'), async (req, res, next) => {
+    try {
+      const db = await dbProvider();
+      const auth = req.auth!;
+      await db.query(
+        `UPDATE direct_messages SET read_at = NOW()
+         WHERE id = $1 AND school_id = $2 AND recipient_user_id = $3 AND read_at IS NULL`,
+        [req.params.id, auth.schoolId, auth.userId]
+      );
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // Security & Facilities Officer Portal
+  // Required permission: portal.security_officer.view  OR  portal.facilities.view
+  // ─────────────────────────────────────────────────────────────────────────
+  router.get('/security', async (req, res, next) => {
+    try {
+      const auth = (req as any).auth as { schoolId: string; userId: string; permissions: string[] };
+      if (
+        !auth.permissions.includes('portal.security_officer.view') &&
+        !auth.permissions.includes('portal.facilities.view') &&
+        !auth.permissions.includes('system.settings.manage')
+      ) {
+        return res.status(403).json({ error: 'Access denied' });
+      }
+
+      const db = (req as any).db as import('../db/connection.js').DbClient;
+      const { schoolId } = auth;
+
+      // KPIs
+      const today = new Date().toISOString().slice(0, 10);
+
+      const [visitorsRes, incidentsRes, maintenanceRes, alertsRes] = await Promise.all([
+        db.query<{ c: string }>(
+          `SELECT COUNT(*)::text AS c FROM facility_visitor_logs
+           WHERE school_id = $1 AND DATE(checked_in_at) = $2`,
+          [schoolId, today]
+        ),
+        db.query<{ c: string }>(
+          `SELECT COUNT(*)::text AS c FROM discipline_incidents
+           WHERE school_id = $1`,
+          [schoolId]
+        ),
+        db.query<{ c: string }>(
+          `SELECT COUNT(*)::text AS c FROM facility_maintenance_tickets
+           WHERE school_id = $1 AND status NOT IN ('RESOLVED')`,
+          [schoolId]
+        ),
+        db.query<{ c: string }>(
+          `SELECT COUNT(*)::text AS c FROM security_events
+           WHERE school_id = $1 AND DATE(created_at) = $2`,
+          [schoolId, today]
+        ),
+      ]);
+
+      // Recent visitors (last 20 today)
+      const visitorsData = await db.query<{
+        id: string;
+        visitor_name: string;
+        purpose: string;
+        checked_in_at: string;
+        checked_out_at: string | null;
+        host_staff_name: string;
+      }>(
+        `SELECT id, visitor_name, purpose, checked_in_at, checked_out_at,
+                host_name AS host_staff_name
+         FROM facility_visitor_logs
+         WHERE school_id = $1 AND DATE(checked_in_at) = $2
+         ORDER BY checked_in_at DESC
+         LIMIT 20`,
+        [schoolId, today]
+      );
+
+      // Open incidents
+      const incidentsData = await db.query<{
+        id: string;
+        incident_type: string;
+        description: string;
+        reported_at: string;
+        status: string;
+        location: string;
+      }>(
+        `SELECT id, category AS incident_type, description, incident_date AS reported_at,
+                'ACTIVE' AS status, 'Campus' AS location
+         FROM discipline_incidents
+         WHERE school_id = $1
+         ORDER BY incident_date DESC
+         LIMIT 10`,
+        [schoolId]
+      );
+
+      // School info
+      const schoolRes = await db.query<{
+        name: string; current_academic_year: string; current_term: string;
+      }>(
+        `SELECT name,
+                COALESCE((SELECT year_label FROM academic_years WHERE school_id = $1 AND is_current = true LIMIT 1), 'N/A') AS current_academic_year,
+                COALESCE((SELECT term_name FROM academic_terms WHERE school_id = $1 AND is_current = true LIMIT 1), 'N/A') AS current_term
+         FROM schools WHERE id = $1`,
+        [schoolId]
+      );
+
+      // Workflows
+      const workflowsRes = await db.query(
+        `SELECT id, title, status, created_at FROM inter_portal_workflows
+         WHERE school_id = $1 AND recipient_user_id = $2 AND status = 'SUBMITTED'
+         ORDER BY created_at DESC LIMIT 10`,
+        [schoolId, auth.userId]
+      );
+
+      const { formatAddisAbabaTimestamp } = await import('../utils/ethiopianCalendar.js');
+      const serverEth = formatAddisAbabaTimestamp(new Date()).ethiopian;
+
+      res.json({
+        school: schoolRes.rows[0] ?? { name: '', current_academic_year: '', current_term: '' },
+        serverTime: { ethiopian: serverEth },
+        kpis: {
+          visitorLogsToday: Number(visitorsRes.rows[0]?.c ?? 0),
+          openIncidents: Number(incidentsRes.rows[0]?.c ?? 0),
+          pendingMaintenanceTickets: Number(maintenanceRes.rows[0]?.c ?? 0),
+          securityAlertsToday: Number(alertsRes.rows[0]?.c ?? 0),
+        },
+        recentVisitors: visitorsData.rows,
+        openIncidents: incidentsData.rows,
+        workflows: workflowsRes.rows,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   return router;
 }
