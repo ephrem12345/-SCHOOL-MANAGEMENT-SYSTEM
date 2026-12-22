@@ -9,7 +9,8 @@ export interface NavItem {
 }
 
 export function getPortalHomePath(permissions: string[], roleCode?: string): string {
-  if (roleCode === 'DIRECTOR' || permissions.includes('dashboard.view')) return '/dashboard';
+  if (roleCode === 'DIRECTOR' || permissions.includes('portal.director.view')) return '/portal/director';
+  if (roleCode === 'VICE_DIRECTOR' && permissions.includes('portal.vice_director.view')) return '/portal/vice-director';
   if (roleCode === 'GOVERNANCE' && permissions.includes('portal.governance.view')) return '/portal/governance';
   if (roleCode === 'ACADEMIC_AFFAIRS' && permissions.includes('portal.academic_affairs.view')) return '/portal/academic-affairs';
   if (roleCode === 'DEPARTMENT_HEAD' && permissions.includes('portal.department.view')) return '/portal/department-head';
@@ -29,6 +30,14 @@ export function getPortalHomePath(permissions: string[], roleCode?: string): str
   if (roleCode === 'FACILITY_SECURITY_OFFICER' && permissions.includes('portal.facilities.view')) return '/portal/facilities';
   if (roleCode === 'QA_OFFICER' && permissions.includes('portal.qa.view')) return '/portal/quality-assurance';
   if (roleCode === 'SYSTEM_ADMIN' && permissions.includes('portal.system_admin.view')) return '/portal/system-admin';
+  if (roleCode === 'REGISTRAR' && permissions.includes('portal.registrar.view')) return '/portal/registrar';
+  if (roleCode === 'TEACHER' && permissions.includes('portal.teacher.view')) return '/portal/teacher';
+  if (roleCode === 'FINANCE_OFFICER' && permissions.includes('portal.finance.view')) return '/portal/finance';
+  if (roleCode === 'LIBRARIAN' && permissions.includes('portal.librarian.view')) return '/portal/library';
+  if (roleCode === 'SECURITY_OFFICER' && permissions.includes('portal.security_officer.view')) return '/portal/security';
+  if (roleCode === 'AUDITOR' && permissions.includes('portal.auditor.view')) return '/security';
+  if (roleCode === 'STUDENT' && permissions.includes('portal.student.view')) return '/portal/student';
+  if (roleCode === 'PARENT' && permissions.includes('portal.parent.view')) return '/portal/parent';
   if (
     permissions.includes('security_soc.overview.view') &&
     !permissions.includes('portal.registrar.view') &&
@@ -51,6 +60,8 @@ export function getPortalHomePath(permissions: string[], roleCode?: string): str
 }
 
 export const PORTAL_NAV_ITEMS: NavItem[] = [
+  { id: 'director-portal', label: 'Director Dashboard', href: '/portal/director', permission: 'portal.director.view', iconName: 'LayoutDashboard', group: 'Executive Portals' },
+  { id: 'vice-director-portal', label: 'Vice Director Portal', href: '/portal/vice-director', permission: 'portal.vice_director.view', iconName: 'Briefcase', group: 'Executive Portals' },
   { id: 'governance-portal', label: 'Governance Portal', href: '/portal/governance', permission: 'portal.governance.view', iconName: 'Landmark', group: 'Operational Portals' },
   { id: 'academic-affairs-portal', label: 'Academic Affairs', href: '/portal/academic-affairs', permission: 'portal.academic_affairs.view', iconName: 'Compass', group: 'Operational Portals' },
   { id: 'registrar-portal', label: 'Registrar & Admissions', href: '/portal/registrar', permission: 'portal.registrar.view', iconName: 'UserPlus', group: 'Operational Portals' },
@@ -73,6 +84,8 @@ export const PORTAL_NAV_ITEMS: NavItem[] = [
   { id: 'clubs-portal', label: 'Sports & Clubs', href: '/portal/clubs', permission: 'portal.clubs.view', iconName: 'Trophy', group: 'Operational Portals' },
   { id: 'transport-portal', label: 'Transport & Fleet', href: '/portal/transport', permission: 'portal.transport.view', iconName: 'Bus', group: 'Operational Portals' },
   { id: 'facilities-portal', label: 'Security & Facilities', href: '/portal/facilities', permission: 'portal.facilities.view', iconName: 'ShieldAlert', group: 'Operational Portals' },
+  { id: 'security-officer-portal', label: 'Campus Security Officer', href: '/portal/security', permission: 'portal.security_officer.view', iconName: 'ShieldCheck', group: 'Operational Portals' },
+  { id: 'auditor-portal', label: 'Internal Auditor', href: '/portal/security', permission: 'portal.auditor.view', iconName: 'Eye', group: 'Operational Portals' },
   { id: 'qa-portal', label: 'Quality Assurance', href: '/portal/quality-assurance', permission: 'portal.qa.view', iconName: 'CheckCircle2', group: 'Operational Portals' },
   { id: 'system-admin-portal', label: 'System Administration', href: '/portal/system-admin', permission: 'portal.system_admin.view', iconName: 'Settings', group: 'Operational Portals' },
   { id: 'student-portal', label: 'Student Portal', href: '/portal/student', permission: 'portal.student.view', iconName: 'GraduationCap', group: 'Operational Portals' },
@@ -129,7 +142,8 @@ export const DIRECTOR_NAV_ITEMS: NavItem[] = [
   { id: 'compliance-center', label: 'Compliance Center', href: '/modules/compliance', permission: 'compliance.view', iconName: 'ClipboardList', group: 'Assurance & Approvals' },
 
   // Personal & Security
-  { id: 'notifications', label: 'Notifications', href: '/modules/notifications', permission: 'dashboard.view', iconName: 'Bell', group: 'Account & Security', badgeKey: 'notifications' },
+  { id: 'notifications', label: 'Notifications', href: '/notifications', permission: 'messaging.use', iconName: 'Bell', group: 'Account & Security', badgeKey: 'notifications' },
+  { id: 'messages', label: 'Messages', href: '/messages', permission: 'messaging.use', iconName: 'MessageSquare', group: 'Account & Security' },
   { id: 'my-profile', label: 'My Profile', href: '/profile', permission: 'school_profile.view', iconName: 'UserCircle', group: 'Account & Security' },
   { id: 'security-center', label: 'Security Center', href: '/security', permission: 'security_reports.view_authorized', iconName: 'Lock', group: 'Account & Security' },
   { id: 'help-support', label: 'Help and Support', href: '/modules/help', permission: 'school_profile.view', iconName: 'HelpCircle', group: 'Account & Security' },
@@ -203,6 +217,7 @@ const NAV_ID_KEY_MAP: Record<string, string> = {
   'reports-analytics': 'nav.reports',
   'compliance-center': 'nav.complianceCenter',
   'notifications': 'nav.notifications',
+  'messages': 'inboxTitle',
   'my-profile': 'myProfile',
   'security-center': 'securityCenter',
   'help-support': 'nav.helpSupport',
