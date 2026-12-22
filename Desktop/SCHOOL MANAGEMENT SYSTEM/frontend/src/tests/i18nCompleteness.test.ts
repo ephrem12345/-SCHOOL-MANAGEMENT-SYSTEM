@@ -163,7 +163,7 @@ describe('AMHSMS Complete Multilingual i18n Quality Gate', () => {
   it('8. translates all portal navigation items and all 22 SOC navigation sections in every language', async () => {
     const portalItems = ALL_NAV_ITEMS.filter((i) => i.href.startsWith('/portal/'));
     expect(portalItems.length).toBeGreaterThanOrEqual(24);
-    expect(DIRECTOR_NAV_ITEMS.length).toBe(38);
+    expect(DIRECTOR_NAV_ITEMS.length).toBe(39);
     expect(SOC_NAV_ITEMS.length).toBe(22);
 
     for (const code of CORE_LANGUAGE_CODES) {

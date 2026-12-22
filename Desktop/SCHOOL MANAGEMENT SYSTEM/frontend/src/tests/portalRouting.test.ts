@@ -3,7 +3,7 @@ import { ALL_NAV_ITEMS, getPortalHomePath } from '../lib/navigation';
 
 describe('Role-separated 26-portal landing routing & navigation', () => {
   it('routes all AMHSMS roles cleanly to their authorized portal home', () => {
-    expect(getPortalHomePath(['dashboard.view'], 'DIRECTOR')).toBe('/dashboard');
+    expect(getPortalHomePath(['dashboard.view'], 'DIRECTOR')).toBe('/portal/director');
     expect(getPortalHomePath(['portal.governance.view'], 'GOVERNANCE')).toBe('/portal/governance');
     expect(getPortalHomePath(['portal.academic_affairs.view'], 'ACADEMIC_AFFAIRS')).toBe('/portal/academic-affairs');
     expect(getPortalHomePath(['portal.department.view'], 'DEPARTMENT_HEAD')).toBe('/portal/department-head');

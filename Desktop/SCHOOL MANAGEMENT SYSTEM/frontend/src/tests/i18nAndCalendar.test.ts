@@ -5,10 +5,10 @@ import { LANGUAGES, t } from '../lib/i18n';
 import { formatSchoolDate, formatAddisTime } from '../lib/ethiopianCalendar';
 
 describe('AMHSMS Frontend Localization, Navigation & Ethiopian Calendar', () => {
-  it('defines all 38 required Director sidebar navigation items with unique IDs and permissions', () => {
-    expect(DIRECTOR_NAV_ITEMS.length).toBe(38);
+  it('defines all 39 required Director sidebar navigation items with unique IDs and permissions', () => {
+    expect(DIRECTOR_NAV_ITEMS.length).toBe(39);
     const ids = new Set(DIRECTOR_NAV_ITEMS.map((i) => i.id));
-    expect(ids.size).toBe(38);
+    expect(ids.size).toBe(39);
     for (const item of DIRECTOR_NAV_ITEMS) {
       expect(item.permission.length).toBeGreaterThan(3);
       expect(item.href.startsWith('/')).toBe(true);
