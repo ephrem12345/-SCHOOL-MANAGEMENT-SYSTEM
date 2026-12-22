@@ -200,6 +200,26 @@ export function createAuthMiddleware(dbProvider: () => Promise<DbClient> = getDb
       // Update sliding activity timestamp
       await db.query(`UPDATE sessions SET last_activity_at = NOW() WHERE id = $1`, [session.id]);
 
+      // Mandatory first-login password change enforcement.
+      // Only blocks non-auth routes so the user can still call POST /auth/change-password.
+      const mustChangeRow = await db.query<{ must_change_password: boolean }>(
+        `SELECT must_change_password FROM users WHERE id = $1`,
+        [authCtx.userId]
+      );
+      if (mustChangeRow.rows[0]?.must_change_password) {
+        const isPasswordChangePath =
+          req.path === '/change-password' ||
+          req.originalUrl.endsWith('/change-password');
+        const isLogoutPath = req.path === '/logout' || req.originalUrl.endsWith('/logout');
+        if (!isPasswordChangePath && !isLogoutPath) {
+          res.status(403).json({
+            error: 'You must change your password before continuing.',
+            code: 'MUST_CHANGE_PASSWORD',
+          });
+          return;
+        }
+      }
+
       req.auth = authCtx;
       req.sessionInfo = {
         sessionId: session.id,
