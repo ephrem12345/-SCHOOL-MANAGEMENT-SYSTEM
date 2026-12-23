@@ -1,7 +1,7 @@
 # AMHSMS Development Milestone Roadmap & Commit Progress Tracker
 
 **Repository Target:** 1,200 meaningful, test-verified engineering commits  
-**Current Progress:** **34 / 1,200 commits (2.8%)** *(as of Milestone 1 baseline)*  
+**Current Progress:** **37 / 1,200 commits (3.1%)** *(as of Milestone 1 joined Teacher–Head attendance update)*  
 **Engineering Rules:**
 - Every commit represents real, atomic code, documentation, localization, or test work inside this project.
 - No fake, empty, whitespace-only, or CHANGELOG-padding commits.
@@ -11,7 +11,7 @@
 
 ---
 
-## Completed Baseline & Recent Milestones (Commits 1–34)
+## Completed Baseline & Recent Milestones (Commits 1–37)
 
 | Range | Commit Count | Milestone Summary | Verification |
 | --- | --- | --- | --- |
@@ -23,7 +23,10 @@
 | Teacher Attendance Overhaul (`13585f3`) | 1 | Enforced Director read-only SoD on `POST /academics/attendance`, added Morning/Afternoon session & Draft/Submit register (`TeacherAttendanceView.tsx`), 50% absence alert, trend & PDF reports | `teacherAttendance.test.ts` |
 | Security & Vice Director Portals (`0d06b3e`) | 1 | Fixed `auth.permissions.has(...)` `Map` check, `dbProvider()` usage & `schools` SQL in `GET /portals/security`, wired `/portal/security` & `/portal/vice-director`, verified `portalIntegration.test.ts` | `portalIntegration.test.ts` (24/24) |
 | Teacher Account & Security Settings (`1866863`) | 1 | Built `TeacherAccountView.tsx` (real profile updates, active session revocation, password change) with integration suite | `teacherAccount.test.ts` |
-| Milestone Roadmap Documentation | 1 | Added `docs/MILESTONE_ROADMAP.md` tracking real progress toward 1,200 meaningful commits | Full suite + security check |
+| Milestone Roadmap Documentation (`5ff2832`) | 1 | Added `docs/MILESTONE_ROADMAP.md` tracking real progress toward 1,200 meaningful commits | Full suite + security check |
+| Joined Attendance Backend & Head Telemetry | 1 | Added shared `attendanceDashboardService.ts`, live Teacher-to-Head submit notifications, `GET /director/attendance-dashboard`, `overview-portal` sync, and joined integration tests | `teacherAttendance.test.ts` (3/3) + backend suite |
+| School Head & Teacher Attendance UI Sync | 1 | Built `SchoolHeadAttendanceDashboard.tsx`, integrated into `/portal/director`, `/portal/vice-director`, and `/modules/attendance`, and upgraded Teacher Portal Dashboard & register sync status | `tsc --noEmit` + `npm --prefix frontend test` |
+| Roadmap Update (`37 / 1,200`) | 1 | Updated `docs/MILESTONE_ROADMAP.md` progress count after joined Teacher–Head milestone | Full suite + security check |
 
 ---
 
@@ -31,7 +34,7 @@
 
 | ID | Milestone Domain | Planned Commits | Completed | Remaining | Core Feature & Hardening Scope |
 | --- | --- | --- | --- | --- | --- |
-| **M1** | **Core Security, Wave 1 & Teacher Operations** | 100 | **34** | 66 | Auth/MFA/RBAC/RLS baseline, Wave 1 inbox/notifications/password policy, Teacher session attendance (`Morning`/`Afternoon`, `Draft`/`Submit`, >=50% alert, PDF export), real Teacher Settings, offline attendance sync queue UI, E2E teacher workflow specs |
+| **M1** | **Core Security, Wave 1 & Teacher Operations** | 100 | **37** | 63 | Auth/MFA/RBAC/RLS baseline, Wave 1 inbox/notifications/password policy, Teacher session attendance (`Morning`/`Afternoon`, `Draft`/`Submit`, >=50% alert, PDF export), live joined School Head Attendance Dashboard, real Teacher Settings, offline queue UI, E2E teacher workflow specs |
 | **M2** | **Registrar, Admissions & SIS** | 100 | 0 | 100 | Online admissions validation, transfer workflows, Ethiopian grade promotion rules, class roster batch CSV import/validation, QR student ID generation & tests |
 | **M3** | **Examinations, Gradebooks & Report Cards** | 100 | 0 | 100 | Subject/grade CA weighting templates, multi-stage grade approval workflows, signed report card PDF batch generation, QR transcript verification portal |
 | **M4** | **Ethiopian Finance, Chapa & Payroll** | 100 | 0 | 100 | Term fee invoicing, Chapa payment webhook idempotency & signature verification tests, cashier shift variance controls, Proclamation 1395/2025 payslip PDFs, procurement 3-way match |
