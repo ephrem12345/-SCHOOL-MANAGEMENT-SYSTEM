@@ -141,7 +141,9 @@ export default function StudentsPage() {
                         <td className="py-2.5 pr-4 font-mono text-indigo-600">{st.student_code}</td>
                         <td className="py-2.5 pr-4 font-semibold text-slate-900">{st.full_name}</td>
                         <td className="py-2.5 pr-4">{st.grade_name} • {st.section_name}</td>
-                        <td className="py-2.5 pr-4">{st.gender}</td>
+                        <td className="py-2.5 pr-4">
+                          {st.gender === 'M' ? t('public:genderMale') : st.gender === 'F' ? t('public:genderFemale') : st.gender}
+                        </td>
                         <td className="py-2.5 pr-4">{st.gpa_avg}%</td>
                         <td className="py-2.5 pr-4">{st.attendance_rate}%</td>
                         <td className="py-2.5">
