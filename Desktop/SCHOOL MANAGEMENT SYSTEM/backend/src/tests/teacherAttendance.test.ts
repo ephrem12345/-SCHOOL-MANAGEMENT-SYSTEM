@@ -10,11 +10,14 @@ describe('Teacher Portal Attendance — Sessions, Draft/Submit, 50% Alert, Repor
   let schoolId = '';
   let teacherAgent: ReturnType<typeof request.agent>;
   let teacherCsrf = '';
+  let dirAgent: ReturnType<typeof request.agent>;
+  let dirCsrf = '';
   let assignedSectionId = '';
   let unassignedSectionId = '';
   let studentIds: string[] = [];
 
   const STAFF_PASS = process.env.SEED_STAFF_PASSWORD || 'Amhsms#Staff2026!Pass';
+  const DIRECTOR_PASS = process.env.SEED_DIRECTOR_PASSWORD || 'Amhsms#Dir2026!Secure';
 
   beforeAll(async () => {
     db = await createDbClient({ inMemory: true });
@@ -31,6 +34,15 @@ describe('Teacher Portal Attendance — Sessions, Draft/Submit, 50% Alert, Repor
     expect(login.status).toBe(200);
     expect(login.body.status).toBe('AUTHENTICATED');
     teacherCsrf = login.body.csrfToken as string;
+
+    dirAgent = request.agent(app);
+    const dirLogin = await dirAgent.post('/api/v1/auth/login').send({
+      username: 'director.aykel',
+      password: DIRECTOR_PASS,
+    });
+    expect(dirLogin.status).toBe(200);
+    expect(dirLogin.body.status).toBe('AUTHENTICATED');
+    dirCsrf = dirLogin.body.csrfToken as string;
 
     const tPortal = await teacherAgent.get('/api/v1/portals/teacher');
     expect(tPortal.status).toBe(200);
@@ -207,5 +219,134 @@ describe('Teacher Portal Attendance — Sessions, Draft/Submit, 50% Alert, Repor
       `/api/v1/academics/attendance/report.pdf?sectionId=${unassignedSectionId}&date=${testDate}&period=daily`
     );
     expect(forbidPdf.status).toBe(403);
+  });
+
+  it('joins Teacher Submit-to-Head flow live with School Head Attendance Dashboard, alerts, notifications and PDF review', async () => {
+    const syncDate = '2026-12-28'; // Fresh ISO week Monday
+    const targetStudentId = studentIds[0]!;
+
+    // 1. Before teacher marks attendance, Head Dashboard shows section as pending NOT_MARKED
+    const beforeHead = await dirAgent.get(
+      `/api/v1/director/attendance-dashboard?date=${syncDate}&session=MORNING`
+    );
+    expect(beforeHead.status).toBe(200);
+    const pendingBefore = beforeHead.body.alerts.pendingClasses as Array<{ sectionId: string; status: string }>;
+    const initialPendingCount = beforeHead.body.alerts.classesPendingSubmissionCount as number;
+    expect(pendingBefore.find((c) => c.sectionId === assignedSectionId)?.status).toBe('NOT_MARKED');
+    expect(beforeHead.body.periods.daily.total).toBe(0);
+
+    // 2. Teacher saves DRAFT -> Head Dashboard still keeps section pending (DRAFT) and does not count as submitted
+    const draftRes = await teacherAgent
+      .post('/api/v1/academics/attendance')
+      .set('x-csrf-token', teacherCsrf)
+      .send({
+        sectionId: assignedSectionId,
+        attendanceDate: syncDate,
+        session: 'MORNING',
+        submissionStatus: 'DRAFT',
+        entries: studentIds.map((id, i) => ({
+          studentId: id,
+          status: i === 0 ? 'ABSENT' : 'PRESENT',
+        })),
+      });
+    expect(draftRes.status).toBe(200);
+
+    const draftHead = await dirAgent.get(
+      `/api/v1/director/attendance-dashboard?date=${syncDate}&session=MORNING`
+    );
+    expect(draftHead.status).toBe(200);
+    expect(draftHead.body.periods.daily.total).toBe(0);
+    expect(
+      (draftHead.body.alerts.pendingClasses as Array<{ sectionId: string; status: string }>).find(
+        (c) => c.sectionId === assignedSectionId
+      )?.status
+    ).toBe('DRAFT');
+
+    // 3. Teacher clicks Submit to Head -> syncs live to School Head Attendance Dashboard & Notifications
+    const subRes = await teacherAgent
+      .post('/api/v1/academics/attendance')
+      .set('x-csrf-token', teacherCsrf)
+      .send({
+        sectionId: assignedSectionId,
+        attendanceDate: syncDate,
+        session: 'MORNING',
+        submissionStatus: 'SUBMITTED',
+        entries: studentIds.map((id, i) => ({
+          studentId: id,
+          status: i === 0 ? 'ABSENT' : 'PRESENT',
+          remarks: i === 0 ? 'Family emergency' : '',
+        })),
+      });
+    expect(subRes.status).toBe(200);
+    expect(subRes.body.headNotificationsSent).toBeGreaterThanOrEqual(1);
+
+    const afterHead = await dirAgent.get(
+      `/api/v1/director/attendance-dashboard?date=${syncDate}&session=MORNING`
+    );
+    expect(afterHead.status).toBe(200);
+    expect(afterHead.body.periods.daily.total).toBe(studentIds.length);
+    expect(afterHead.body.periods.daily.present).toBe(studentIds.length - 1);
+    expect(afterHead.body.periods.daily.absent).toBe(1);
+    expect(afterHead.body.alerts.classesPendingSubmissionCount).toBe(initialPendingCount - 1);
+    expect(
+      (afterHead.body.alerts.pendingClasses as Array<{ sectionId: string }>).some(
+        (c) => c.sectionId === assignedSectionId
+      )
+    ).toBe(false);
+
+    const compRow = (afterHead.body.classComparison as Array<{
+      sectionId: string;
+      submissionStatus: string;
+      submittedBy: string | null;
+      present: number;
+    }>).find((c) => c.sectionId === assignedSectionId);
+    expect(compRow?.submissionStatus).toBe('SUBMITTED');
+    expect(compRow?.submittedBy).toBeTruthy();
+    expect(compRow?.present).toBe(studentIds.length - 1);
+
+    expect(afterHead.body.alerts.students50PctAbsentCount).toBeGreaterThanOrEqual(1);
+    expect(
+      (afterHead.body.alerts.students50PctAbsent as Array<{ studentId: string }>).some(
+        (s) => s.studentId === targetStudentId
+      )
+    ).toBe(true);
+    expect(
+      (afterHead.body.recentActivities as Array<{ action: string }>).some(
+        (a) => a.action === 'ATTENDANCE_REGISTER_SUBMITTED'
+      )
+    ).toBe(true);
+
+    // 4. School Head Notification Centre received both submission + 50% absence alert notifications
+    const headNotifs = await dirAgent.get('/api/v1/notifications/my');
+    expect(headNotifs.status).toBe(200);
+    const notifSubjects = (headNotifs.body.notifications as Array<{ subject: string }>).map((n) => n.subject);
+    expect(notifSubjects.some((s) => s.startsWith('Attendance Submitted:'))).toBe(true);
+    expect(notifSubjects.some((s) => s.startsWith('50% Weekly Absence Alert:'))).toBe(true);
+
+    // 5. Director overview portal includes attendanceDashboard & Head can export class PDF, while SoD holds
+    const overviewPortal = await dirAgent.get('/api/v1/director/overview-portal');
+    expect(overviewPortal.status).toBe(200);
+    expect(overviewPortal.body.attendanceDashboard).toBeTruthy();
+
+    const headPdf = await dirAgent.get(
+      `/api/v1/academics/attendance/report.pdf?sectionId=${assignedSectionId}&date=${syncDate}&session=MORNING&period=daily`
+    );
+    expect(headPdf.status).toBe(200);
+    expect(headPdf.headers['content-type']).toContain('application/pdf');
+
+    const teacherForbidden = await teacherAgent.get('/api/v1/director/attendance-dashboard');
+    expect(teacherForbidden.status).toBe(403);
+
+    const headMutateForbidden = await dirAgent
+      .post('/api/v1/academics/attendance')
+      .set('x-csrf-token', dirCsrf)
+      .send({
+        sectionId: assignedSectionId,
+        attendanceDate: syncDate,
+        session: 'MORNING',
+        submissionStatus: 'SUBMITTED',
+        entries: [{ studentId: targetStudentId, status: 'PRESENT' }],
+      });
+    expect(headMutateForbidden.status).toBe(403);
   });
 });

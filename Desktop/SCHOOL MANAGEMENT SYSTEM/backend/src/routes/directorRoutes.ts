@@ -3,6 +3,10 @@ import { z } from 'zod';
 import { type DbClient } from '../db/connection.js';
 import { createAuthMiddleware, getClientMeta } from '../middleware/authMiddleware.js';
 import { appendAuditLog } from '../services/auditService.js';
+import {
+  buildSchoolHeadAttendanceDashboard,
+  normalizeHeadSessionFilter,
+} from '../services/attendanceDashboardService.js';
 import { formatAddisAbabaTimestamp } from '../utils/ethiopianCalendar.js';
 
 const DOMAIN_PERMISSION_MAP: Record<string, string> = {
@@ -585,15 +589,43 @@ export function createDirectorRouter(dbProvider: () => Promise<DbClient>) {
   router.get('/attendance', requirePermission('attendance_reports.view'), async (req, res, next) => {
     try {
       const db = await dbProvider();
-      const rows = await db.query(
-        `SELECT stat_date::text, ethiopian_date, student_present, student_total,
-                teacher_present, teacher_total, admin_present, admin_total
-         FROM attendance_daily_stats
-         WHERE school_id = $1
-         ORDER BY stat_date DESC`,
-        [req.auth!.schoolId]
+      const dateStr =
+        typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
+          ? req.query.date
+          : new Date().toISOString().slice(0, 10);
+      const sessionFilter = normalizeHeadSessionFilter(req.query.session);
+      const [rows, headDashboard] = await Promise.all([
+        db.query(
+          `SELECT stat_date::text, ethiopian_date, student_present, student_total,
+                  teacher_present, teacher_total, admin_present, admin_total
+           FROM attendance_daily_stats
+           WHERE school_id = $1
+           ORDER BY stat_date DESC`,
+          [req.auth!.schoolId]
+        ),
+        buildSchoolHeadAttendanceDashboard(db, req.auth!.schoolId, dateStr, sessionFilter),
+      ]);
+      res.json({ attendanceStats: rows.rows, headDashboard });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/attendance-dashboard', requirePermission('attendance_reports.view'), async (req, res, next) => {
+    try {
+      const db = await dbProvider();
+      const dateStr =
+        typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
+          ? req.query.date
+          : new Date().toISOString().slice(0, 10);
+      const sessionFilter = normalizeHeadSessionFilter(req.query.session);
+      const headDashboard = await buildSchoolHeadAttendanceDashboard(
+        db,
+        req.auth!.schoolId,
+        dateStr,
+        sessionFilter
       );
-      res.json({ attendanceStats: rows.rows });
+      res.json(headDashboard);
     } catch (err) {
       next(err);
     }
@@ -835,7 +867,7 @@ export function createDirectorRouter(dbProvider: () => Promise<DbClient>) {
             (SELECT COUNT(*)::text FROM students WHERE school_id = $1 AND enrollment_status = 'ENROLLED') AS total_students,
             (SELECT COUNT(*)::text FROM teachers_staff WHERE school_id = $1 AND status = 'ACTIVE') AS total_staff,
             COALESCE((SELECT ROUND(100.0 * COUNT(*) FILTER (WHERE status = 'PRESENT') / NULLIF(COUNT(*), 0), 1)::text
-              FROM student_attendance_records WHERE school_id = $1 AND attendance_date = CURRENT_DATE), '0') AS attendance_today,
+              FROM student_attendance_records WHERE school_id = $1 AND attendance_date = CURRENT_DATE AND submission_status = 'SUBMITTED'), '0') AS attendance_today,
             COALESCE((SELECT ROUND(AVG(avg_score), 1)::text FROM grades WHERE school_id = $1), '0') AS pass_rate,
             (SELECT COUNT(*)::text FROM approval_requests WHERE school_id = $1 AND status = 'PENDING') AS pending_approvals,
             (SELECT COUNT(*)::text FROM security_alerts WHERE school_id = $1 AND acknowledged_at IS NULL) AS open_alerts,
@@ -864,6 +896,9 @@ export function createDirectorRouter(dbProvider: () => Promise<DbClient>) {
         ),
       ]);
 
+      const todayStr = new Date().toISOString().slice(0, 10);
+      const attendanceDashboard = await buildSchoolHeadAttendanceDashboard(db, sid, todayStr, 'ALL');
+
       const k = kpis.rows[0];
       const { ethiopian, timeAddis } = formatAddisAbabaTimestamp(new Date());
 
@@ -884,6 +919,7 @@ export function createDirectorRouter(dbProvider: () => Promise<DbClient>) {
           budgetUtilizationPct: k?.budget_util ?? '0',
           activeAnnouncements: Number(k?.active_ann ?? 0),
         },
+        attendanceDashboard,
         recentAnnouncements: announcements.rows,
         pendingApprovals: approvals.rows,
         departmentSummary: depts.rows,

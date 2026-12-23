@@ -13,6 +13,7 @@ import {
   resolveTeacherProfile,
 } from '../security/portalAccess.js';
 import { gregorianToEthiopian, formatAddisAbabaTimestamp } from '../utils/ethiopianCalendar.js';
+import { formatAttendanceActivity, getIsoWeekRange } from '../services/attendanceDashboardService.js';
 import { resolveRequestLang } from '../utils/errorLocalization.js';
 import { configureEthiopicPdfDocument, getPdfLabels } from '../utils/pdfLocalization.js';
 import {
@@ -52,20 +53,6 @@ const batchAttendanceSchema = z.object({
 
 function normalizeAttSession(raw: unknown): 'MORNING' | 'AFTERNOON' {
   return String(raw ?? 'MORNING').trim().toUpperCase() === 'AFTERNOON' ? 'AFTERNOON' : 'MORNING';
-}
-
-function getIsoWeekRange(dateStr: string): { weekStart: string; weekEnd: string } {
-  const [y, m, d] = dateStr.split('-').map(Number);
-  const dt = new Date(Date.UTC(y!, m! - 1, d!));
-  const isoDay = dt.getUTCDay() === 0 ? 7 : dt.getUTCDay(); // Mon=1 .. Sun=7
-  const mon = new Date(dt);
-  mon.setUTCDate(dt.getUTCDate() - (isoDay - 1));
-  const sun = new Date(mon);
-  sun.setUTCDate(mon.getUTCDate() + 6);
-  return {
-    weekStart: mon.toISOString().slice(0, 10),
-    weekEnd: sun.toISOString().slice(0, 10),
-  };
 }
 
 const createAssessmentSchema = z.object({
@@ -721,37 +708,7 @@ export function createAcademicsRouter(dbProvider: () => Promise<DbClient>) {
         );
       })
       .slice(0, 8)
-      .map((row) => {
-        const md = row.metadata ?? {};
-        const mdSecId = typeof md.sectionId === 'string' ? md.sectionId : row.resource_id ?? '';
-        const secLabel =
-          typeof md.sectionLabel === 'string'
-            ? md.sectionLabel
-            : sectionNameById.get(mdSecId) ?? (typeof md.sectionName === 'string' ? md.sectionName : 'Class');
-        const sessLabel = typeof md.session === 'string' ? ` (${md.session === 'AFTERNOON' ? 'Afternoon' : 'Morning'})` : '';
-        const actor = typeof md.actorName === 'string' ? md.actorName : row.actor_username ?? 'Teacher';
-        let description = '';
-        if (row.action === 'ATTENDANCE_REGISTER_SUBMITTED') {
-          description = `Attendance submitted (${secLabel}${sessLabel}) by ${actor}`;
-        } else if (row.action === 'ATTENDANCE_DRAFT_SAVED') {
-          description = `Attendance draft saved (${secLabel}${sessLabel}) by ${actor}`;
-        } else if (row.action === 'ATTENDANCE_50PCT_ALERT_TRIGGERED') {
-          const stName = typeof md.studentName === 'string' ? md.studentName : 'Student';
-          description = `50% absence alert generated (${stName})`;
-        } else if (row.action === 'ATTENDANCE_REPORT_VIEWED') {
-          description = `Class report viewed (${secLabel})`;
-        } else if (row.action === 'ATTENDANCE_REPORT_EXPORTED') {
-          description = `Class report exported to PDF (${secLabel})`;
-        } else {
-          description = `${row.action} (${secLabel})`;
-        }
-        return {
-          id: row.id,
-          action: row.action,
-          description,
-          createdAt: row.created_at,
-        };
-      });
+      .map((row) => formatAttendanceActivity(row, sectionNameById));
 
     const historyEntries = historyRes.rows.map((h) => {
       const total = Number(h.total);
@@ -891,6 +848,12 @@ export function createAcademicsRouter(dbProvider: () => Promise<DbClient>) {
       const ethDate = gregorianToEthiopian(attendanceDate).formatted;
       let absentNotifications = 0;
       let conflictsDetected = 0;
+      let headNotificationsSent = 0;
+      let secPresentCount = 0;
+      let secAbsentCount = 0;
+      let secLateCount = 0;
+      let secExcusedCount = 0;
+      let secRecordedCount = 0;
 
       await db.withTransaction(async (tx) => {
         for (const item of entries) {
@@ -899,6 +862,11 @@ export function createAcademicsRouter(dbProvider: () => Promise<DbClient>) {
             [item.studentId, sectionId, auth.schoolId]
           );
           if (!validStudent.rows[0]) continue;
+          secRecordedCount++;
+          if (item.status === 'PRESENT') secPresentCount++;
+          else if (item.status === 'ABSENT') secAbsentCount++;
+          else if (item.status === 'LATE') secLateCount++;
+          else if (item.status === 'EXCUSED') secExcusedCount++;
 
           const existingRec = await tx.query<{ status: string; client_sync_id: string | null; parent_alert_sent: boolean }>(
             `SELECT status, client_sync_id, parent_alert_sent FROM student_attendance_records
@@ -1067,18 +1035,40 @@ export function createAcademicsRouter(dbProvider: () => Promise<DbClient>) {
           classification: 'INTERNAL',
           ipAddress: meta.ipAddress,
           userAgent: meta.userAgent,
-          metadata: {
-            sectionId,
-            sectionName,
-            sectionLabel,
-            actorName: auth.fullName,
-            attendanceDate,
-            session,
-            count: entries.length,
-            absentNotifications,
-            conflictsDetected,
-          },
-        });
+            metadata: {
+              sectionId,
+              sectionName,
+              sectionLabel,
+              actorName: auth.fullName,
+              attendanceDate,
+              session,
+              count: secRecordedCount,
+              presentCount: secPresentCount,
+              absentCount: secAbsentCount,
+              lateCount: secLateCount,
+              excusedCount: secExcusedCount,
+              absentNotifications,
+              conflictsDetected,
+            },
+          });
+
+        const activeHeads = await db.query<{ id: string }>(
+          `SELECT u.id FROM users u JOIN roles r ON r.id = u.role_id
+           WHERE u.school_id = $1 AND r.code = 'DIRECTOR' AND u.account_status = 'ACTIVE'`,
+          [auth.schoolId]
+        );
+        const sessPretty = session === 'AFTERNOON' ? 'Afternoon' : 'Morning';
+        for (const head of activeHeads.rows) {
+          await sendNotification(db, {
+            schoolId: auth.schoolId,
+            recipientUserId: head.id,
+            channel: 'IN_APP',
+            subject: `Attendance Submitted: ${sectionLabel} (${sessPretty})`,
+            body: `${auth.fullName} submitted ${secRecordedCount} records for ${sectionLabel} on ${ethDate} (${attendanceDate}). Present: ${secPresentCount}, Absent: ${secAbsentCount}, Late: ${secLateCount}, Excused: ${secExcusedCount}.`,
+            templateKey: `attendance_submitted_${sectionId}_${attendanceDate}_${session}`,
+          }).catch(() => undefined);
+          headNotificationsSent++;
+        }
 
         // Evaluate 50% Weekly Absence Rule across sessions in the ISO week of attendanceDate
         const { weekStart, weekEnd } = getIsoWeekRange(attendanceDate);
@@ -1105,11 +1095,6 @@ export function createAcademicsRouter(dbProvider: () => Promise<DbClient>) {
         );
 
         if (alertCandidates.rows.length > 0) {
-          const directors = await db.query<{ id: string }>(
-            `SELECT u.id FROM users u JOIN roles r ON r.id = u.role_id
-             WHERE u.school_id = $1 AND r.code = 'DIRECTOR' AND u.account_status = 'ACTIVE'`,
-            [auth.schoolId]
-          );
           for (const al of alertCandidates.rows) {
             const absentSessions = Number(al.absent_sessions);
             const totalSessions = Number(al.total_sessions);
@@ -1133,7 +1118,7 @@ export function createAcademicsRouter(dbProvider: () => Promise<DbClient>) {
               [auth.schoolId, al.student_id, weekStart]
             );
             if (!existingAlert.rows[0]) {
-              for (const dir of directors.rows) {
+              for (const dir of activeHeads.rows) {
                 await sendNotification(db, {
                   schoolId: auth.schoolId,
                   recipientUserId: dir.id,
@@ -1181,6 +1166,7 @@ export function createAcademicsRouter(dbProvider: () => Promise<DbClient>) {
         submissionStatus,
         session,
         absentNotifications,
+        headNotificationsSent,
         conflictsDetected,
         triggeredAlerts,
       });
