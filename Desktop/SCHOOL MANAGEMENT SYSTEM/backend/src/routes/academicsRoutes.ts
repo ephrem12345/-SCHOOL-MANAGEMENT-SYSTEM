@@ -5,6 +5,7 @@ import QRCode from 'qrcode';
 import { type DbClient } from '../db/connection.js';
 import { createAuthMiddleware, getClientMeta } from '../middleware/authMiddleware.js';
 import { appendAuditLog } from '../services/auditService.js';
+import { recordSecurityEvent } from '../services/socDetectionEngine.js';
 import { sendNotification } from '../services/notificationService.js';
 import {
   canAccessStudentRecord,
@@ -22,6 +23,7 @@ import {
   ETHIOPIAN_PERIOD_TIMES,
   generateVerificationCode,
 } from '../utils/schoolDomain.js';
+import { getSubjectCurriculumMetadata } from '../utils/ethiopianCurriculum.js';
 
 const createTimetableSlotSchema = z.object({
   sectionId: z.string().uuid(),
@@ -126,15 +128,28 @@ export function createAcademicsRouter(dbProvider: () => Promise<DbClient>) {
     try {
       const db = await dbProvider();
       const auth = req.auth!;
-      const [sectionsRes, subjectsRes, teachersRes] = await Promise.all([
+      const [gradesRes, sectionsRes, subjectsRes, teachersRes, assignCountRes] = await Promise.all([
         db.query(
-          `SELECT sec.id, sec.name, sec.grade_id, g.name AS grade_name, g.level
-           FROM sections sec JOIN grades g ON g.id = sec.grade_id
-           WHERE sec.school_id = $1 ORDER BY g.level, sec.name`,
+          `SELECT id, level, name, stream, sections_count FROM grades WHERE school_id = $1 ORDER BY level, stream`,
           [auth.schoolId]
         ),
         db.query(
-          `SELECT id, code, name, grade_level FROM subjects WHERE school_id = $1 ORDER BY grade_level, name`,
+          `SELECT sec.id, sec.name, sec.grade_id, sec.capacity, sec.enrolled_count,
+                  g.name AS grade_name, g.level, g.stream,
+                  ts.full_name AS homeroom_teacher_name
+           FROM sections sec
+           JOIN grades g ON g.id = sec.grade_id
+           LEFT JOIN teachers_staff ts ON ts.id = sec.homeroom_teacher_id
+           WHERE sec.school_id = $1
+           ORDER BY g.level, sec.name`,
+          [auth.schoolId]
+        ),
+        db.query<{ id: string; code: string; name: string; grade_level: number; department_name: string }>(
+          `SELECT s.id, s.code, s.name, s.grade_level, COALESCE(d.name, 'Academic Affairs') AS department_name
+           FROM subjects s
+           LEFT JOIN departments d ON d.id = s.department_id
+           WHERE s.school_id = $1
+           ORDER BY s.grade_level, s.name`,
           [auth.schoolId]
         ),
         db.query(
@@ -142,11 +157,30 @@ export function createAcademicsRouter(dbProvider: () => Promise<DbClient>) {
            WHERE school_id = $1 AND staff_category = 'TEACHER' ORDER BY full_name`,
           [auth.schoolId]
         ),
+        db.query<{ c: string }>(
+          `SELECT COUNT(*)::text AS c FROM teacher_subject_assignments WHERE school_id = $1`,
+          [auth.schoolId]
+        ),
       ]);
+      const subjects = subjectsRes.rows.map((s) => {
+        const meta = getSubjectCurriculumMetadata(s.code);
+        return {
+          ...s,
+          stream_category: meta.streamCategory,
+          stream_label: meta.streamLabel,
+          periods_per_week: meta.periodsPerWeek,
+        };
+      });
       res.json({
+        grades: gradesRes.rows,
         sections: sectionsRes.rows,
-        subjects: subjectsRes.rows,
+        subjects,
         teachers: teachersRes.rows,
+        summary: {
+          totalClasses: sectionsRes.rows.length,
+          totalSubjects: subjects.length,
+          totalAssignments: Number(assignCountRes.rows[0]?.c ?? 0),
+        },
       });
     } catch (err) {
       next(err);
@@ -1600,7 +1634,15 @@ export function createAcademicsRouter(dbProvider: () => Promise<DbClient>) {
     try {
       const parsed = createAssessmentSchema.safeParse(req.body);
       if (!parsed.success) {
-        res.status(400).json({ error: 'Invalid assessment schema', issues: parsed.error.issues });
+        const issueMsg = parsed.error.issues
+          .map((iss) => `${iss.path.join('.') || 'field'}: ${iss.message}`)
+          .join('; ');
+        res.status(400).json({
+          error: `Invalid assessment data (${issueMsg})`,
+          code: 'VALIDATION_ERROR',
+          detail: `Invalid assessment data: ${issueMsg}`,
+          issues: parsed.error.issues,
+        });
         return;
       }
       const db = await dbProvider();
@@ -1635,8 +1677,11 @@ export function createAcademicsRouter(dbProvider: () => Promise<DbClient>) {
       );
       const currentTotal = Number(weightCheck.rows[0]?.total_weight ?? 0);
       if (currentTotal + d.weightPct > 100.01) {
+        const msg = `Total continuous assessment weight exceeds 100% (currently ${currentTotal}%, requested +${d.weightPct}%).`;
         res.status(400).json({
-          error: `Total continuous assessment weight exceeds 100% (currently ${currentTotal}%, requested +${d.weightPct}%)`,
+          error: msg,
+          code: 'VALIDATION_ERROR',
+          detail: msg,
         });
         return;
       }
@@ -1729,7 +1774,14 @@ export function createAcademicsRouter(dbProvider: () => Promise<DbClient>) {
     try {
       const parsed = batchMarksSchema.safeParse(req.body);
       if (!parsed.success) {
-        res.status(400).json({ error: 'Invalid marks submission payload' });
+        const issueMsg = parsed.error.issues
+          .map((iss) => `${iss.path.join('.') || 'marks'}: ${iss.message}`)
+          .join('; ');
+        res.status(400).json({
+          error: `Invalid marks submission: ${issueMsg}`,
+          code: 'VALIDATION_ERROR',
+          detail: `Invalid marks submission: ${issueMsg}`,
+        });
         return;
       }
       const db = await dbProvider();
@@ -1765,7 +1817,8 @@ export function createAcademicsRouter(dbProvider: () => Promise<DbClient>) {
       const maxScore = Number(assess.max_score);
       for (const e of parsed.data.entries) {
         if (e.score > maxScore) {
-          res.status(400).json({ error: `Score ${e.score} exceeds maximum possible score (${maxScore})` });
+          const msg = `Score ${e.score} exceeds maximum possible score (${maxScore}).`;
+          res.status(400).json({ error: msg, code: 'VALIDATION_ERROR', detail: msg });
           return;
         }
       }
@@ -2619,6 +2672,45 @@ export function createAcademicsRouter(dbProvider: () => Promise<DbClient>) {
     try {
       const db = await dbProvider();
       const auth = req.auth!;
+      const meta = getClientMeta(req);
+      const allowedRoles = ['DIRECTOR', 'VICE_DIRECTOR', 'ACADEMIC_AFFAIRS', 'EXAM_COORDINATOR', 'DEPARTMENT_HEAD', 'REGISTRAR', 'TEACHER'];
+      if (!allowedRoles.includes(auth.roleCode)) {
+        await appendAuditLog(db, {
+          schoolId: auth.schoolId,
+          actorId: auth.userId,
+          actorUsername: auth.username,
+          actorRole: auth.roleCode,
+          action: 'DENIED:semester_marks.list',
+          resourceType: 'semester_grade_sheets',
+          outcome: 'DENIED',
+          classification: 'RESTRICTED',
+          ipAddress: meta.ipAddress,
+          userAgent: meta.userAgent,
+        });
+        await recordSecurityEvent(db, {
+          schoolId: auth.schoolId,
+          eventCode: 'UNAUTHORIZED_PORTAL_ACCESS',
+          category: 'AUTHZ',
+          severity: 'HIGH',
+          detectionSource: 'ACADEMICS_GRADE_GUARD',
+          actorUserId: auth.userId,
+          actorUsername: auth.username,
+          actorRole: auth.roleCode,
+          targetResource: 'semester_grade_sheets',
+          sourceIp: meta.ipAddress,
+          httpMethod: req.method,
+          requestPath: req.originalUrl,
+          httpStatus: 403,
+          userAgent: meta.userAgent,
+          summary: `Unauthorized access attempt by ${auth.username} (${auth.roleCode}) to semester grade sheets.`,
+        });
+        res.status(403).json({
+          error: 'Not authorized to inspect semester grade sheets.',
+          code: 'FORBIDDEN',
+          detail: 'Missing required role scope for semester grade sheets',
+        });
+        return;
+      }
       const { sectionId, subjectId, semester, examType } = req.query as Record<string, string>;
 
       let where = `sgs.school_id = $1`;
@@ -2657,13 +2749,45 @@ export function createAcademicsRouter(dbProvider: () => Promise<DbClient>) {
     try {
       const db = await dbProvider();
       const auth = req.auth!;
+      const meta = getClientMeta(req);
+      const allowedRoles = ['DIRECTOR', 'VICE_DIRECTOR', 'ACADEMIC_AFFAIRS', 'EXAM_COORDINATOR', 'DEPARTMENT_HEAD', 'REGISTRAR', 'TEACHER'];
+      if (!allowedRoles.includes(auth.roleCode)) {
+        res.status(403).json({ error: 'Not authorized to inspect grade sheet entries.', code: 'FORBIDDEN' });
+        return;
+      }
       const { sheetId } = req.params;
 
       const sheetRow = await db.query<{
-        id: string; school_id: string; section_id: string; teacher_id: string; status: string;
-      }>(`SELECT id, school_id, section_id, teacher_id, status FROM semester_grade_sheets WHERE id = $1`, [sheetId]);
+        id: string; school_id: string; section_id: string; subject_id: string; teacher_id: string; status: string;
+      }>(`SELECT id, school_id, section_id, subject_id, teacher_id, status FROM semester_grade_sheets WHERE id = $1`, [sheetId]);
       const sheet = sheetRow.rows[0];
       if (!sheet || sheet.school_id !== auth.schoolId) { res.status(404).json({ error: 'Sheet not found' }); return; }
+
+      if (auth.roleCode === 'TEACHER') {
+        const tch = await resolveTeacherProfile(db, auth.schoolId, auth.userId);
+        const ownsSheet = Boolean(tch && sheet.teacher_id === tch.id);
+        const teachesSection = await canTeacherManageClass(db, auth, sheet.section_id, sheet.subject_id, req);
+        if (!ownsSheet && !teachesSection) {
+          await appendAuditLog(db, {
+            schoolId: auth.schoolId,
+            actorId: auth.userId,
+            actorUsername: auth.username,
+            actorRole: auth.roleCode,
+            action: 'DENIED:semester_marks.entries',
+            resourceType: 'semester_grade_sheets',
+            resourceId: sheet.id,
+            outcome: 'DENIED',
+            classification: 'RESTRICTED',
+            ipAddress: meta.ipAddress,
+            userAgent: meta.userAgent,
+          });
+          res.status(403).json({
+            error: 'You are not assigned to this class or subject grade sheet.',
+            code: 'CLASS_SCOPE_FORBIDDEN',
+          });
+          return;
+        }
+      }
 
       const entries = await db.query(
         `SELECT s.id AS student_id, s.student_code, s.full_name,
@@ -2704,8 +2828,48 @@ export function createAcademicsRouter(dbProvider: () => Promise<DbClient>) {
         })),
       });
       const parsed = bodySchema.safeParse(req.body);
-      if (!parsed.success) { res.status(400).json({ error: 'Invalid semester marks data', details: parsed.error.flatten() }); return; }
+      if (!parsed.success) {
+        const fieldBounds: Record<string, string> = {
+          classwork: 'Classwork (0–20)',
+          homework: 'Homework (0–10)',
+          quiz: 'Quiz (0–10)',
+          test: 'Test (0–20)',
+          midterm: `${(req.body as { examType?: string })?.examType === 'Final' ? 'Final Exam' : 'Midterm'} (0–40)`,
+        };
+        const formatted = parsed.error.issues.slice(0, 3).map((iss) => {
+          const [root, idx, field] = iss.path;
+          if (root === 'entries' && typeof idx === 'number' && typeof field === 'string') {
+            const label = fieldBounds[field] ?? field;
+            return `Row #${idx + 1} ${label}: ${iss.message}`;
+          }
+          return `${iss.path.join('.') || 'field'}: ${iss.message}`;
+        });
+        const detailMsg = `Invalid semester marks: ${formatted.join('; ')}`;
+        res.status(400).json({
+          error: detailMsg,
+          code: 'VALIDATION_ERROR',
+          detail: detailMsg,
+          details: parsed.error.flatten(),
+        });
+        return;
+      }
       const d = parsed.data;
+
+      if (d.status === 'SUBMITTED') {
+        const hasAnyScore = d.entries.some(
+          (e) =>
+            e.classwork !== null && e.classwork !== undefined ||
+            e.homework !== null && e.homework !== undefined ||
+            e.quiz !== null && e.quiz !== undefined ||
+            e.test !== null && e.test !== undefined ||
+            e.midterm !== null && e.midterm !== undefined
+        );
+        if (!hasAnyScore) {
+          const msg = 'Enter at least one student mark before submitting to School Head.';
+          res.status(400).json({ error: msg, code: 'VALIDATION_ERROR', detail: msg });
+          return;
+        }
+      }
 
       // Verify teacher owns this section/subject assignment
       const assignCheck = await db.query(
@@ -2713,6 +2877,21 @@ export function createAcademicsRouter(dbProvider: () => Promise<DbClient>) {
         [auth.schoolId, tch.id, d.sectionId, d.subjectId]
       );
       if (!assignCheck.rows[0]) { res.status(403).json({ error: 'You are not assigned to this class/subject' }); return; }
+
+      const existingSheet = await db.query<{ id: string; status: string }>(
+        `SELECT id, status FROM semester_grade_sheets
+         WHERE school_id = $1 AND academic_year = $2 AND semester = $3
+           AND section_id = $4 AND subject_id = $5 AND exam_type = $6
+         LIMIT 1`,
+        [auth.schoolId, d.academicYear, d.semester, d.sectionId, d.subjectId, d.examType]
+      );
+      if (existingSheet.rows[0]?.status === 'APPROVED') {
+        res.status(409).json({
+          error: 'This grade sheet has already been approved by School Head.',
+          code: 'CONFLICT',
+        });
+        return;
+      }
 
       // Upsert sheet
       const sheetRes = await db.query<{ id: string; status: string }>(
@@ -2749,6 +2928,46 @@ export function createAcademicsRouter(dbProvider: () => Promise<DbClient>) {
         );
       }
 
+      if (d.status === 'SUBMITTED') {
+        const meta = getClientMeta(req);
+        await appendAuditLog(db, {
+          schoolId: auth.schoolId,
+          actorId: auth.userId,
+          actorUsername: auth.username,
+          actorRole: auth.roleCode,
+          action: 'SEMESTER_MARKS_SUBMITTED',
+          resourceType: 'semester_grade_sheets',
+          resourceId: sheetId,
+          outcome: 'SUCCESS',
+          classification: 'INTERNAL',
+          ipAddress: meta.ipAddress,
+          userAgent: meta.userAgent,
+          metadata: {
+            sectionId: d.sectionId,
+            subjectId: d.subjectId,
+            semester: d.semester,
+            examType: d.examType,
+            academicYear: d.academicYear,
+            entryCount: d.entries.length,
+          },
+        });
+        const activeHeads = await db.query<{ id: string }>(
+          `SELECT u.id FROM users u JOIN roles r ON r.id = u.role_id
+           WHERE u.school_id = $1 AND r.code IN ('DIRECTOR', 'VICE_DIRECTOR') AND u.account_status = 'ACTIVE'`,
+          [auth.schoolId]
+        );
+        for (const head of activeHeads.rows) {
+          await sendNotification(db, {
+            schoolId: auth.schoolId,
+            recipientUserId: head.id,
+            channel: 'IN_APP',
+            subject: `Semester Grade Sheet Submitted (${d.semester} • ${d.examType})`,
+            body: `${auth.fullName} submitted semester marks (${d.academicYear}) for School Head review.`,
+            templateKey: `semester_marks_submitted_${sheetId}`,
+          }).catch(() => undefined);
+        }
+      }
+
       res.json({ ok: true, sheetId, status: d.status });
     } catch (err) { next(err); }
   });
@@ -2775,6 +2994,20 @@ export function createAcademicsRouter(dbProvider: () => Promise<DbClient>) {
         [action === 'APPROVE' ? 'APPROVED' : 'RETURNED', auth.userId, reason ?? null, sheetId, auth.schoolId]
       );
       if (!result.rows[0]) { res.status(404).json({ error: 'Sheet not found or not in reviewable state' }); return; }
+      await appendAuditLog(db, {
+        schoolId: auth.schoolId,
+        actorId: auth.userId,
+        actorUsername: auth.username,
+        actorRole: auth.roleCode,
+        action: `SEMESTER_MARKS_${action}`,
+        resourceType: 'semester_grade_sheets',
+        resourceId: sheetId,
+        outcome: 'SUCCESS',
+        classification: 'INTERNAL',
+        ipAddress: getClientMeta(req).ipAddress,
+        userAgent: getClientMeta(req).userAgent,
+        metadata: { reason: reason ?? null },
+      });
       res.json({ ok: true, sheetId, status: action === 'APPROVE' ? 'APPROVED' : 'RETURNED' });
     } catch (err) { next(err); }
   });
@@ -2802,6 +3035,187 @@ export function createAcademicsRouter(dbProvider: () => Promise<DbClient>) {
       );
       res.json({ results: rows.rows });
     } catch (err) { next(err); }
+  });
+
+  // GET /academics/grade-management – Head Portal overview: KPIs + submissions + final results
+  router.get('/grade-management', requirePermission('academics.grades.verify'), async (req, res, next) => {
+    try {
+      const db = await dbProvider();
+      const auth = req.auth!;
+      const {
+        gradeLevel,
+        academicYear,
+        semester,
+        section,
+      } = req.query as Record<string, string>;
+
+      const level = gradeLevel ? parseInt(gradeLevel, 10) : null;
+
+      // ── KPI counts – separate queries to avoid PGlite subquery issues ───────
+      const [studRes, approvedRes, pendingRes, submissionsRes] = await Promise.all([
+        db.query<{ cnt: string }>(`SELECT COUNT(*) AS cnt FROM students WHERE school_id = $1 AND enrollment_status IN ('ENROLLED','NEW_ADMISSION','TRANSFERRED_IN')`, [auth.schoolId]),
+        db.query<{ cnt: string }>(`SELECT COUNT(*) AS cnt FROM semester_grade_sheets WHERE school_id = $1 AND status = 'APPROVED'`, [auth.schoolId]),
+        db.query<{ cnt: string }>(`SELECT COUNT(*) AS cnt FROM semester_grade_sheets WHERE school_id = $1 AND status IN ('SUBMITTED','UNDER_REVIEW')`, [auth.schoolId]),
+        db.query<{ cnt: string }>(`SELECT COUNT(*) AS cnt FROM semester_grade_sheets WHERE school_id = $1 AND created_at >= date_trunc('year', CURRENT_TIMESTAMP)`, [auth.schoolId]),
+      ]);
+
+      const kpi = {
+        total_students:    studRes.rows[0]?.cnt        ?? '0',
+        complete_results:  approvedRes.rows[0]?.cnt    ?? '0',
+        pending_review:    pendingRes.rows[0]?.cnt     ?? '0',
+        published_results: approvedRes.rows[0]?.cnt    ?? '0',
+        grade_submissions: submissionsRes.rows[0]?.cnt ?? '0',
+      };
+
+      // ── Submissions (teacher grade sheets for the selected grade) ───────────
+      let subWhere = `sgs.school_id = $1`;
+      const subParams: unknown[] = [auth.schoolId];
+
+      if (level) {
+        subParams.push(level);
+        subWhere += ` AND g.level = $${subParams.length}`;
+      }
+      if (academicYear) {
+        subParams.push(academicYear);
+        subWhere += ` AND sgs.academic_year = $${subParams.length}`;
+      }
+      if (semester) {
+        subParams.push(semester);
+        subWhere += ` AND sgs.semester = $${subParams.length}`;
+      }
+      if (section) {
+        subParams.push(section);
+        subWhere += ` AND sec.name = $${subParams.length}`;
+      }
+
+      const sheetsRes = await db.query(
+        `SELECT sgs.id, sgs.status, sgs.academic_year, sgs.semester, sgs.exam_type,
+                sgs.submitted_at, sgs.reviewed_at, sgs.return_reason,
+                sec.name AS section_name, g.name AS grade_name, g.level AS grade_level,
+                sub.name AS subject_name,
+                ts.full_name AS teacher_name,
+                (SELECT COUNT(*) FROM semester_grade_entries e WHERE e.sheet_id = sgs.id) AS entry_count
+         FROM semester_grade_sheets sgs
+         JOIN sections sec ON sec.id = sgs.section_id
+         JOIN grades g ON g.id = sec.grade_id
+         JOIN subjects sub ON sub.id = sgs.subject_id
+         JOIN teachers_staff ts ON ts.id = sgs.teacher_id
+         WHERE ${subWhere}
+         ORDER BY sgs.created_at DESC
+         LIMIT 50`,
+        subParams
+      );
+
+      // ── Final results: approved sheets, flat rows aggregated in JS ──────────
+      let resWhere = `sgs.school_id = $1 AND sgs.status = 'APPROVED'`;
+      const resParams: unknown[] = [auth.schoolId];
+
+      if (level) {
+        resParams.push(level);
+        resWhere += ` AND g.level = $${resParams.length}`;
+      }
+      if (academicYear) {
+        resParams.push(academicYear);
+        resWhere += ` AND sgs.academic_year = $${resParams.length}`;
+      }
+      if (semester) {
+        resParams.push(semester);
+        resWhere += ` AND sgs.semester = $${resParams.length}`;
+      }
+
+      // Flat rows: one row per student × subject
+      const rawRows = await db.query<{
+        student_id: string; student_code: string; full_name: string;
+        subject_name: string; total: string | null;
+      }>(
+        `SELECT
+           st.id AS student_id,
+           st.student_code,
+           st.full_name,
+           sub.name AS subject_name,
+           e.total
+         FROM semester_grade_entries e
+         JOIN semester_grade_sheets sgs ON sgs.id = e.sheet_id
+         JOIN students st ON st.id = e.student_id
+         JOIN subjects sub ON sub.id = sgs.subject_id
+         JOIN sections sec ON sec.id = sgs.section_id
+         JOIN grades g ON g.id = sec.grade_id
+         WHERE ${resWhere}
+         ORDER BY st.full_name, sub.name
+         LIMIT 2000`,
+        resParams
+      );
+
+      // Aggregate in JS: group by student
+      const studentMap = new Map<string, {
+        studentId: string; studentCode: string; fullName: string;
+        subjectScores: Record<string, number>; scores: number[];
+      }>();
+      for (const row of rawRows.rows) {
+        if (!studentMap.has(row.student_id)) {
+          studentMap.set(row.student_id, {
+            studentId: row.student_id,
+            studentCode: row.student_code,
+            fullName: row.full_name,
+            subjectScores: {},
+            scores: [],
+          });
+        }
+        const entry = studentMap.get(row.student_id)!;
+        if (row.total != null) {
+          const score = typeof row.total === 'number' ? row.total : parseFloat(String(row.total));
+          if (!isNaN(score)) {
+            entry.subjectScores[row.subject_name] = Math.round(score * 10) / 10;
+            entry.scores.push(score);
+          }
+        }
+      }
+
+      // Sort by average descending, build ranked list
+      const finalResults = Array.from(studentMap.values())
+        .map((s) => {
+          const avg = s.scores.length > 0
+            ? Math.round((s.scores.reduce((a, b) => a + b, 0) / s.scores.length) * 10) / 10
+            : null;
+          const total = s.scores.length > 0
+            ? Math.round(s.scores.reduce((a, b) => a + b, 0) * 10) / 10
+            : null;
+          return { ...s, total, average: avg, status: avg != null && avg >= 50 ? 'PASS' : 'FAIL' };
+        })
+        .sort((a, b) => (b.average ?? -1) - (a.average ?? -1))
+        .slice(0, 50)
+        .map((s, i) => ({ ...s, rank: i + 1 }));
+
+      // Grade performance summary
+      const passCount = finalResults.filter((r) => r.status === 'PASS').length;
+      const totalCount = finalResults.length;
+      const passRate = totalCount > 0 ? Math.round((passCount / totalCount) * 100) : 0;
+      const avgScore = totalCount > 0
+        ? Math.round(finalResults.reduce((s, r) => s + (r.average ?? 0), 0) / totalCount * 10) / 10
+        : 0;
+
+      res.json({
+        kpis: {
+          totalStudents:    parseInt(kpi.total_students,    10),
+          completeResults:  parseInt(kpi.complete_results,  10),
+          pendingReview:    parseInt(kpi.pending_review,    10),
+          publishedResults: parseInt(kpi.published_results, 10),
+          gradeSubmissions: parseInt(kpi.grade_submissions, 10),
+        },
+        sheets:       sheetsRes.rows,
+        finalResults,
+        performance: {
+          passRate,
+          failRate: 100 - passRate,
+          avgScore,
+          topStudents: finalResults.slice(0, 2).map((r) => ({ name: r.fullName, avg: r.average })),
+        },
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error('[grade-management] error:', msg);
+      res.status(500).json({ error: msg, code: 'GRADE_MANAGEMENT_ERROR' });
+    }
   });
 
   return router;

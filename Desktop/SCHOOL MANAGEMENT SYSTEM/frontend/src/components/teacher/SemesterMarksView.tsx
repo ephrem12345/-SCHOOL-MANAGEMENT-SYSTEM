@@ -8,6 +8,7 @@ import {
 } from 'lucide-react';
 import { ApiError, apiFetch } from '@/lib/api';
 import { EmptyState, LoadingState } from '@/components/StateViews';
+import { gradeLabel, sheetStatusStyle, scoreColor } from '@/lib/gradeUtils';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -43,25 +44,6 @@ const SEMESTER_OPTIONS = ['First Semester', 'Second Semester'];
 const EXAM_TYPES       = ['Midterm', 'Final'];
 const YEAR_OPTIONS     = ['2019 E.C.', '2018 E.C.', '2020 E.C.'];
 
-function gradeLabel(total: number | null): string {
-  if (total === null) return '—';
-  if (total >= 90) return 'A+';
-  if (total >= 85) return 'A';
-  if (total >= 80) return 'B+';
-  if (total >= 75) return 'B';
-  if (total >= 65) return 'C';
-  if (total >= 50) return 'D';
-  return 'F';
-}
-
-function statusColor(total: number | null): string {
-  if (total === null) return 'text-slate-400';
-  if (total >= 85) return 'text-emerald-600';
-  if (total >= 65) return 'text-blue-600';
-  if (total >= 50) return 'text-amber-600';
-  return 'text-rose-600';
-}
-
 function statusLabel(total: number | null): string {
   if (total === null) return '—';
   if (total >= 85) return 'Excellent';
@@ -72,20 +54,13 @@ function statusLabel(total: number | null): string {
 }
 
 function sheetStatusBadge(status: string) {
-  const map: Record<string, { bg: string; text: string; label: string }> = {
-    DRAFT:        { bg: 'bg-slate-100',   text: 'text-slate-600', label: 'Draft' },
-    SUBMITTED:    { bg: 'bg-blue-100',    text: 'text-blue-700',  label: 'Submitted' },
-    UNDER_REVIEW: { bg: 'bg-amber-100',   text: 'text-amber-700', label: 'Under Review' },
-    APPROVED:     { bg: 'bg-emerald-100', text: 'text-emerald-700', label: 'Approved' },
-    RETURNED:     { bg: 'bg-rose-100',    text: 'text-rose-700',  label: 'Returned' },
-  };
-  const s = map[status] ?? map['DRAFT']!;
+  const { bg, text, label } = sheetStatusStyle(status);
   return (
-    <span className={`inline-flex items-center gap-1 text-xs font-semibold px-2 py-0.5 rounded-full ${s.bg} ${s.text}`}>
+    <span className={`inline-flex items-center gap-1 text-xs font-semibold px-2 py-0.5 rounded-full ${bg} ${text}`}>
       {status === 'APPROVED' && <CheckCircle2 className="w-3 h-3" />}
       {status === 'RETURNED' && <AlertTriangle className="w-3 h-3" />}
-      {status === 'SUBMITTED' || status === 'UNDER_REVIEW' ? <Clock className="w-3 h-3" /> : null}
-      {s.label}
+      {(status === 'SUBMITTED' || status === 'UNDER_REVIEW') ? <Clock className="w-3 h-3" /> : null}
+      {label}
     </span>
   );
 }
@@ -94,14 +69,15 @@ function sheetStatusBadge(status: string) {
 
 interface Props {
   assignedClasses: AssignedClass[];
+  defaultSemester?: string;
 }
 
-export function SemesterMarksView({ assignedClasses }: Props) {
+export function SemesterMarksView({ assignedClasses, defaultSemester = 'First Semester' }: Props) {
   // Filter controls
   const [grade,     setGrade]     = useState('');
   const [section,   setSection]   = useState('');
   const [subject,   setSubject]   = useState('');
-  const [semester,  setSemester]  = useState('First Semester');
+  const [semester,  setSemester]  = useState(defaultSemester);
   const [examType,  setExamType]  = useState('Midterm');
   const [acYear,    setAcYear]    = useState('2019 E.C.');
 
@@ -120,16 +96,17 @@ export function SemesterMarksView({ assignedClasses }: Props) {
   const [view,     setView]     = useState<'sheet' | 'history'>('sheet');
 
   // Derive filter options from assigned classes
-  const grades = Array.from(new Map(assignedClasses.map((c) => [c.grade_name, c.grade_name])).values());
+  const grades = Array.from(new Map(assignedClasses.map((c) => [c.grade_name, c.grade_name])).values())
+    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
   const sections = Array.from(
     new Map(assignedClasses.filter((c) => !grade || c.grade_name === grade)
       .map((c) => [c.section_id, { id: c.section_id, name: c.section_name }])).values()
-  );
+  ).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
   const subjects = Array.from(
     new Map(assignedClasses
       .filter((c) => (!grade || c.grade_name === grade) && (!section || c.section_id === section))
       .map((c) => [c.subject_id, { id: c.subject_id, name: c.subject_name, code: c.subject_code }])).values()
-  );
+  ).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
 
   // Load sheets history
   const loadSheets = useCallback(async () => {
@@ -213,10 +190,31 @@ export function SemesterMarksView({ assignedClasses }: Props) {
     }));
   };
 
+  const getComponentLabel = (c: (typeof COMPONENTS)[number]) =>
+    c.key === 'midterm' && examType === 'Final' ? 'Final Exam' : c.label;
+
+  const getCellError = (studentId: string, key: string, max: number): string | null => {
+    const raw = (draft[studentId] as Record<string, string> | undefined)?.[key];
+    if (raw === undefined || raw.trim() === '') return null;
+    const v = Number(raw);
+    if (!Number.isFinite(v) || v < 0 || v > max) {
+      return `0–${max}`;
+    }
+    return null;
+  };
+
   const computeTotal = (studentId: string): number | null => {
     const d = draft[studentId];
     if (!d) return null;
-    const vals = COMPONENTS.map((c) => parseFloat((d as Record<string, string>)[c.key] ?? '') || 0);
+    const hasAnyValue = COMPONENTS.some((c) => {
+      const raw = (d as Record<string, string>)[c.key];
+      return raw !== undefined && raw.trim() !== '';
+    });
+    if (!hasAnyValue) return null;
+    const vals = COMPONENTS.map((c) => {
+      const n = parseFloat((d as Record<string, string>)[c.key] ?? '');
+      return Number.isFinite(n) ? n : 0;
+    });
     return vals.reduce((a, b) => a + b, 0);
   };
 
@@ -226,15 +224,49 @@ export function SemesterMarksView({ assignedClasses }: Props) {
       ...Object.fromEntries(
         COMPONENTS.map((c) => {
           const raw = draft[e.student_id]?.[c.key as keyof typeof draft[string]];
-          const v = parseFloat(raw ?? '');
-          return [c.key, isNaN(v) ? null : v];
+          const v = raw !== undefined && raw.trim() !== '' ? Number(raw) : NaN;
+          return [c.key, Number.isFinite(v) ? v : null];
         })
       ),
     }));
 
   const handleSave = async (submitNow = false) => {
     if (!section || !subject) return;
-    setSaving(!submitNow); setSubmitting(submitNow); setError(''); setNotice('');
+    setError('');
+    setNotice('');
+
+    // Client-side validation per student & component before hitting API
+    const invalidMessages: string[] = [];
+    let hasAnyMark = false;
+    for (const e of entries) {
+      for (const c of COMPONENTS) {
+        const raw = (draft[e.student_id] as Record<string, string> | undefined)?.[c.key];
+        if (raw !== undefined && raw.trim() !== '') {
+          hasAnyMark = true;
+          const v = Number(raw);
+          if (!Number.isFinite(v) || v < 0 || v > c.max) {
+            invalidMessages.push(
+              `${e.full_name} — ${getComponentLabel(c)} must be between 0 and ${c.max} (entered "${raw}")`
+            );
+          }
+        }
+      }
+    }
+
+    if (invalidMessages.length > 0) {
+      const preview = invalidMessages.slice(0, 3).join('; ');
+      const extra = invalidMessages.length > 3 ? ` (+${invalidMessages.length - 3} more)` : '';
+      setError(`Please review highlighted red cells: ${preview}${extra}`);
+      return;
+    }
+
+    if (submitNow && !hasAnyMark) {
+      setError('Please enter at least one student mark before submitting to School Head.');
+      return;
+    }
+
+    setSaving(!submitNow);
+    setSubmitting(submitNow);
     try {
       await apiFetch('/academics/semester-marks', {
         method: 'POST',
@@ -248,7 +280,7 @@ export function SemesterMarksView({ assignedClasses }: Props) {
       await loadStudents();
       await loadSheets();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Save failed');
+      setError(err instanceof ApiError ? (err.detail || err.message) : 'Save failed');
     } finally {
       setSaving(false); setSubmitting(false);
     }
@@ -455,7 +487,7 @@ export function SemesterMarksView({ assignedClasses }: Props) {
                       <th className="px-3 py-3 text-left min-w-[160px]">Student Name</th>
                       {COMPONENTS.map((c) => (
                         <th key={c.key} className="px-3 py-3 text-center w-24">
-                          <div>{c.label}</div>
+                          <div>{getComponentLabel(c)}</div>
                           <div className="text-slate-300 font-normal">({c.pct}%)</div>
                         </th>
                       ))}
@@ -474,22 +506,35 @@ export function SemesterMarksView({ assignedClasses }: Props) {
                           <td className="px-3 py-2.5 text-slate-500 text-xs">{idx + 1}</td>
                           <td className="px-3 py-2.5 font-mono text-indigo-600 text-xs">{e.student_code}</td>
                           <td className="px-3 py-2.5 font-semibold text-slate-900">{e.full_name}</td>
-                          {COMPONENTS.map((c) => (
-                            <td key={c.key} className="px-2 py-2">
-                              <input
-                                type="number"
-                                min={0}
-                                max={c.max}
-                                step="0.5"
-                                disabled={isLocked}
-                                value={(draft[e.student_id] as Record<string, string> | undefined)?.[c.key] ?? ''}
-                                onChange={(ev) => setCell(e.student_id, c.key, ev.target.value)}
-                                placeholder={`0–${c.max}`}
-                                className={`w-full rounded-lg border text-center text-sm py-1.5 px-2 font-mono
-                                  ${isLocked ? 'bg-slate-50 border-slate-100 text-slate-400 cursor-not-allowed' : 'border-slate-200 bg-white hover:border-indigo-300 focus:border-indigo-500 focus:outline-none'}`}
-                              />
-                            </td>
-                          ))}
+                          {COMPONENTS.map((c) => {
+                            const cellErr = getCellError(e.student_id, c.key, c.max);
+                            return (
+                              <td key={c.key} className="px-2 py-2 align-top">
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={c.max}
+                                  step="0.5"
+                                  disabled={isLocked}
+                                  value={(draft[e.student_id] as Record<string, string> | undefined)?.[c.key] ?? ''}
+                                  onChange={(ev) => setCell(e.student_id, c.key, ev.target.value)}
+                                  placeholder={`0–${c.max}`}
+                                  aria-invalid={Boolean(cellErr)}
+                                  className={`w-full rounded-lg border text-center text-sm py-1.5 px-2 font-mono transition
+                                    ${isLocked
+                                      ? 'bg-slate-50 border-slate-100 text-slate-400 cursor-not-allowed'
+                                      : cellErr
+                                        ? 'border-rose-500 bg-rose-50 text-rose-900 ring-2 ring-rose-200 focus:border-rose-600 focus:outline-none'
+                                        : 'border-slate-200 bg-white hover:border-indigo-300 focus:border-indigo-500 focus:outline-none'}`}
+                                />
+                                {cellErr && (
+                                  <div className="text-[10px] font-bold text-rose-600 text-center mt-0.5">
+                                    Max {c.max} ({cellErr})
+                                  </div>
+                                )}
+                              </td>
+                            );
+                          })}
                           <td className="px-3 py-2.5 text-center font-bold text-slate-900">
                             {total !== null ? total.toFixed(1) : '—'}
                           </td>
@@ -500,7 +545,7 @@ export function SemesterMarksView({ assignedClasses }: Props) {
                           </td>
                           <td className="px-3 py-2.5 text-center">
                             {total !== null ? (
-                              <span className={`text-xs font-semibold ${statusColor(total)}`}>
+                              <span className={`text-xs font-semibold ${scoreColor(total)}`}>
                                 {total >= 85 ? '● ' : total >= 65 ? '● ' : '● '}{statusLabel(total)}
                               </span>
                             ) : <span className="text-slate-300 text-xs">Not entered</span>}
@@ -526,8 +571,8 @@ export function SemesterMarksView({ assignedClasses }: Props) {
 
               {/* Calculation note */}
               <div className="px-4 py-3 bg-amber-50 border-t border-amber-100 text-xs text-amber-800">
-                <strong>Calculation Formula:</strong> Total = (Classwork 20% + Homework 10% + Quiz 10% + Test 20% + Midterm 40%)
-                &nbsp;·&nbsp; Annual Average = (First Semester + Second Semester) / 2
+                <strong>Calculation Formula:</strong> Total = (Classwork 20% + Homework 10% + Quiz 10% + Test 20% + {examType === 'Final' ? 'Final Exam' : 'Midterm'} 40%)
+                &nbsp;·&nbsp; Each component accepts scores from 0 up to its percentage max.
               </div>
 
               {/* Action bar */}
@@ -557,7 +602,7 @@ export function SemesterMarksView({ assignedClasses }: Props) {
                   <CheckCircle2 className="w-4 h-4 shrink-0" />
                   {currentSheet?.status === 'APPROVED'
                     ? 'All marks are approved. Contact School Head to unlock for changes.'
-                    : 'All marks are saved. Please submit to the School Head for review.'}
+                    : 'Marks submitted to School Head and awaiting review.'}
                 </div>
               )}
             </div>

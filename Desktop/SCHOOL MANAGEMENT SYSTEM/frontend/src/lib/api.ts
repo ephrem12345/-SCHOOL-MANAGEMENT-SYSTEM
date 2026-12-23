@@ -17,12 +17,14 @@ export function getMemoryCsrfToken(): string {
 export class ApiError extends Error {
   status: number;
   code: string;
+  detail?: string;
   details?: unknown;
 
-  constructor(status: number, code: string, message: string, details?: unknown) {
+  constructor(status: number, code: string, message: string, details?: unknown, detail?: string) {
     super(message);
     this.status = status;
     this.code = code;
+    this.detail = detail;
     this.details = details;
   }
 }
@@ -69,18 +71,26 @@ export async function apiFetch<T>(
   });
 
   if (!res.ok) {
-    let body: { error?: string; code?: string; details?: unknown } = {};
+    let body: { error?: string; code?: string; detail?: string; details?: unknown } = {};
     try {
-      body = (await res.json()) as { error?: string; code?: string; details?: unknown };
+      body = (await res.json()) as { error?: string; code?: string; detail?: string; details?: unknown };
     } catch {
       // non-json error
     }
-    const localizedMsg = translateApiError(body.code, body.error);
+    const rawDetail = typeof body.detail === 'string' ? body.detail : undefined;
+    const localizedMsg = translateApiError(body.code, body.error, undefined, rawDetail);
+    const resolvedCode = body.code || (res.status === 401 ? 'UNAUTHENTICATED' : res.status === 403 ? 'FORBIDDEN' : 'API_ERROR');
+    if (res.status === 401 && typeof window !== 'undefined' && !path.startsWith('/auth/login')) {
+      window.dispatchEvent(
+        new CustomEvent('amhsms:unauthorized', { detail: { code: resolvedCode, path } })
+      );
+    }
     const err = new ApiError(
       res.status,
-      body.code || 'API_ERROR',
+      resolvedCode,
       localizedMsg || `Request failed with status ${res.status}`,
-      body.details
+      body.details,
+      rawDetail
     );
     handleGlobalErrorCodes(err);
     throw err;

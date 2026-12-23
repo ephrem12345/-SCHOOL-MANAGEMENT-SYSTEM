@@ -20,6 +20,14 @@ export type SupportedErrorCode =
   | 'CONFLICT'
   | 'INSUFFICIENT_STOCK'
   | 'WORKFLOW_ROLE_FORBIDDEN'
+  | 'WORKFLOW_SOD_FORBIDDEN'
+  | 'WORKFLOW_RECIPIENT_FORBIDDEN'
+  | 'THREAD_ACCESS_FORBIDDEN'
+  | 'MESSAGE_SCOPE_FORBIDDEN'
+  | 'PARENT_RECIPIENT_FORBIDDEN'
+  | 'STUDENT_RECIPIENT_FORBIDDEN'
+  | 'STUDENT_SCOPE_FORBIDDEN'
+  | 'CLASS_SCOPE_FORBIDDEN'
   | 'RATE_LIMITED'
   | 'DATABASE_UNAVAILABLE'
   | 'INTERNAL_ERROR'
@@ -188,6 +196,78 @@ const ERROR_CATALOG: Record<string, Record<string, string>> = {
     so: 'Doorkaaga looma ogola inuu bilaabo noocan shaqo ee boggaga u dhexeeya.',
     aa: 'Ku gexsi ta poortaalaata taamama qimmisuh idini mali.',
     sid: 'Qeechiikki konne poortaalete looso hanafate fajjantinokki.',
+  },
+  WORKFLOW_SOD_FORBIDDEN: {
+    en: 'Separation of duties prohibits deciding your own workflow submission.',
+    am: 'የስራ ክፍፍል ደንብ የራስዎን ጥያቄ እንዲያጸድቁ አይፈቅድም።',
+    om: 'Qajeelfamni qoodinsa hojii dhimma ofii keessanii akka murteessitan hin hayyamu.',
+    ti: 'ምክፍፋል ስራሕ ናይ ባዕልኹም ሕቶ ንምውሳን ኣይፈቅድን።',
+    so: 'Kala soocida waajibaadka ma ogola inaad go’aan ka gaarto codsigaaga.',
+    aa: 'Taama kurruqti ku isih essero meklaamah idini macalta.',
+    sid: 'Loosu babbaxxino uminke xa’mo murate di-fajjanno.',
+  },
+  WORKFLOW_RECIPIENT_FORBIDDEN: {
+    en: 'You are not authorized to respond to a workflow assigned to another portal or user.',
+    am: 'ለሌላ ፖርታል ወይም ተጠቃሚ የተላከውን የስራ ሂደት ለመመለስ ፈቃድ የለዎትም።',
+    om: 'Adeemsa hojii poortaala yookaan fayyadamaa biraaf ergame deebisuuf hayyama hin qabdan.',
+    ti: 'ናብ ካልእ ፖርታል ወይ ተጠቃሚ ዝተላእከ ስራሕ ንምምላስ ፍቓድ የብልኩምን።',
+    so: 'Looma ogola inaad ka jawaabto shaqo loo diray bog ama isticmaale kale.',
+    aa: 'Aki poortaal hinnay fayyadamaah rubsime taamaama gacsisuh idini mantu.',
+    sid: 'Wole poortaalera woy horonsiraanchira soyinoonni loosira dawaro qolate fajjo dinohe.',
+  },
+  THREAD_ACCESS_FORBIDDEN: {
+    en: 'You are not a participant in this conversation thread.',
+    am: 'የዚህ የመልዕክት ውይይት ተሳታፊ አይደሉም።',
+    om: 'Marii ergaa kana keessatti hirmaataa miti.',
+    ti: 'ናይዚ መልእኽቲ ዘተ ተሳታፊ ኣይኮንኩምን።',
+    so: 'Kama mid tihid ka qaybgalayaasha wadahadalkan.',
+    aa: 'Ta farmo walalih geyto makkino.',
+    sid: 'Konne sokko hasaawira beeqqaanchoho di-ikkitino.',
+  },
+  MESSAGE_SCOPE_FORBIDDEN: {
+    en: 'You are not authorized to message this recipient.',
+    am: 'ለዚህ ተቀባይ መልዕክት ለመላክ ፈቃድ የለዎትም።',
+    om: 'Fudhataa kanaaf ergaa erguuf hayyama hin qabdan.',
+    ti: 'ነዚ ተቐባሊ መልእኽቲ ንምልኣኽ ፍቓድ የብልኩምን።',
+    so: 'Looma ogola inaad fariin u dirto qofkan.',
+    aa: 'Ta gexoh farmo rubsuh idini mantu.',
+    sid: 'Konne adhaancho sokko soyate fajjo dinohe.',
+  },
+  PARENT_RECIPIENT_FORBIDDEN: {
+    en: 'Parents may only message teachers or school administration.',
+    am: 'ወላጆች ለመምህራን ወይም ለትምህርት ቤት አስተዳደር ብቻ መልዕክት መላክ ይችላሉ።',
+    om: 'Maatiin barsiisota yookaan bulchiinsa mana barumsaa qofaaf ergaa erguu danda’u.',
+    ti: 'ወለዲ ንመምህራን ወይ ምምሕዳር ቤት ትምህርቲ ጥራይ መልእኽቲ ክልእኩ ይኽእሉ።',
+    so: 'Waalidiintu waxay fariin u diri karaan macallimiinta ama maamulka dugsiga oo keliya.',
+    aa: 'Xalaayti barsenit hinnay madrasa miraacisoh dabbaah farmo rubsuh duuda.',
+    sid: 'Annuwu rosiisaanote woy rosu mini gashshootira calla sokko soyate dandiinanni.',
+  },
+  STUDENT_RECIPIENT_FORBIDDEN: {
+    en: 'Students may only message assigned teachers or authorized support staff.',
+    am: 'ተማሪዎች ለተመደቡላቸው መምህራን ወይም ለተፈቀደላቸው የድጋፍ ሰራተኞች ብቻ መልዕክት መላክ ይችላሉ።',
+    om: 'Barattoonni barsiisota isaanii yookaan hojjettoota deeggarsaa hayyamaman qofaaf ergaa erguu danda’u.',
+    ti: 'ተምሃሮ ንዝተመደቡሎም መምህራን ወይ ዝተፈቐደሎም ሰራሕተኛታት ደገፍ ጥራይ መልእኽቲ ክልእኩ ይኽእሉ።',
+    so: 'Ardaydu waxay fariin u diri karaan macallimiintooda ama shaqaalaha taageerada ee la ogol yahay oo keliya.',
+    aa: 'Barteyniit keenih doorime barsenit hinnay cato taama abenit dabbaah farmo rubsuh duuda.',
+    sid: 'Rosaano uminsara gannoonni rosiisaanora woy fajjinoonni kaa’lote loosaasineera calla sokko soyate dandiitanno.',
+  },
+  STUDENT_SCOPE_FORBIDDEN: {
+    en: 'You are not authorized to access messages linked to this student record.',
+    am: 'ከዚህ ተማሪ መረጃ ጋር የተያያዙ መልዕክቶችን ለማግኘት ፈቃድ የለዎትም።',
+    om: 'Ergaawwan galmee barataa kanaa waliin walqabatan argachuuf hayyama hin qabdan.',
+    ti: 'ምስ መዝገብ እዚ ተምሃራይ ዝተኣሳሰሩ መልእኽትታት ንምርኣይ ፍቓድ የብልኩምን።',
+    so: 'Looma ogola inaad aragto fariimaha ku xiran diiwaanka ardaygan.',
+    aa: 'Ta barteynah oytih luk geytima farmooita geyuh idini mantu.',
+    sid: 'Konne rosaanchi mashalaqqe ledo amaxamino sokko la’’ate fajjo dinohe.',
+  },
+  CLASS_SCOPE_FORBIDDEN: {
+    en: 'Access restricted to your assigned classes, subjects, or linked students.',
+    am: 'መዳረሻ ለተመደቡልዎ ክፍሎች፣ ትምህርቶች ወይም ተማሪዎች ብቻ የተገደበ ነው።',
+    om: 'Argamni kun dareewwan, barnoota yookaan barattoota isiniif ramadaman qofaaf daangeffameera.',
+    ti: 'ምእታው ንዝተመደቡልኩም ክፍልታት፣ ትምህርትታት ወይ ተምሃሮ ጥራይ ዝተገደበ እዩ።',
+    so: 'Gelitaanku wuxuu ku kooban yahay fasallada, maadooyinka, ama ardayda laguu xilsaaray oo keliya.',
+    aa: 'Gexsit ku kutbe, baritto hinnay barteyniit dabbaah waasime.',
+    sid: 'Eeggo atira gannoonni kifillera, rosu gariranna rosaanora calla gambisantino.',
   },
   RATE_LIMITED: {
     en: 'Too many requests. Please wait briefly before retrying.',

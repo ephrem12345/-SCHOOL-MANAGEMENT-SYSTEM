@@ -341,17 +341,58 @@ export function clearMissingKeyReport(): void {
 export function translateApiError(
   code?: string | null,
   serverMessage?: string | null,
-  lng?: LanguageCode
+  lng?: LanguageCode,
+  detail?: string | null
 ): string {
   const normalizedCode = (code || '').trim().toUpperCase();
+  const lang = normalizeFrontendLang(lng ?? currentLanguage);
+  const trimmedMsg = (serverMessage || '').trim();
+  const trimmedDetail = (detail || '').trim();
+  const genericForbiddenMessages = new Set([
+    'forbidden',
+    'forbidden: insufficient authorized permissions',
+    'access denied',
+    'access forbidden: you lack required permissions for this action.',
+  ]);
+  const genericValidationMessages = new Set([
+    'validation error',
+    'validation failed',
+    'invalid input',
+    'bad request',
+    'invalid request',
+    'request validation failed',
+    'please review the highlighted input fields and try again.',
+  ]);
+
   if (normalizedCode) {
     const key = `errors:${normalizedCode}`;
-    const lang = normalizeFrontendLang(lng ?? currentLanguage);
     const hit = lookupRaw(lang, 'errors', normalizedCode) ?? lookupRaw('en', 'errors', normalizedCode);
-    if (hit) return hit;
+    if (hit) {
+      if (normalizedCode === 'FORBIDDEN') {
+        const hasSpecificServerMessage =
+          Boolean(trimmedMsg) && !genericForbiddenMessages.has(trimmedMsg.toLowerCase());
+        if (lang === 'en' && hasSpecificServerMessage) {
+          return trimmedMsg;
+        }
+        if (lang === 'en' && trimmedDetail) {
+          return `${hit} (${trimmedDetail})`;
+        }
+      }
+      if (normalizedCode === 'VALIDATION_ERROR') {
+        if (trimmedDetail) {
+          return lang === 'en' ? trimmedDetail : `${hit} (${trimmedDetail})`;
+        }
+        const hasSpecificValidationMessage =
+          Boolean(trimmedMsg) && !genericValidationMessages.has(trimmedMsg.toLowerCase());
+        if (lang === 'en' && hasSpecificValidationMessage) {
+          return trimmedMsg;
+        }
+      }
+      return hit;
+    }
     void translateKey(key, { lng: lang, defaultValue: serverMessage || 'Request failed.' });
   }
-  if (serverMessage && serverMessage.trim()) return serverMessage;
+  if (trimmedMsg) return trimmedMsg;
   return translateKey('errors:UNKNOWN_ERROR', { lng });
 }
 
