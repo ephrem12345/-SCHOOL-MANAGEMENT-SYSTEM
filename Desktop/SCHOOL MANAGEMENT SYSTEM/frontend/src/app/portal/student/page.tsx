@@ -1,7 +1,8 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { BookOpen, Calendar, FileDown, CheckCircle2, ClipboardList, Receipt } from 'lucide-react';
+import Link from 'next/link';
+import { BookOpen, Calendar, FileDown, CheckCircle2, ClipboardList, MessageSquare, Receipt } from 'lucide-react';
 import { PortalShell } from '@/components/PortalShell';
 import { EmptyState, ErrorState, LoadingState, StatusBadge } from '@/components/StateViews';
 import { WorkflowInboxPanel } from '@/components/WorkflowInboxPanel';
@@ -172,6 +173,13 @@ export default function StudentPortalPage() {
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
+            <Link
+              href="/messages"
+              className="px-3.5 py-2 rounded-xl text-xs font-semibold bg-indigo-50 border border-indigo-200 text-indigo-700 hover:bg-indigo-100 inline-flex items-center gap-1.5"
+            >
+              <MessageSquare className="w-3.5 h-3.5" />
+              {t('operations:inboxOpenReplyBtn')}
+            </Link>
             {[
               ['overview', t('stuTabOverview')],
               ['assignments', t('stuTabAssignments')],

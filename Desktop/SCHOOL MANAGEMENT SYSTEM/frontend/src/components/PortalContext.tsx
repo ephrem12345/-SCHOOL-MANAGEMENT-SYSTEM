@@ -185,6 +185,17 @@ export function PortalProvider({ children }: { children: React.ReactNode }) {
   }, [refreshSession]);
 
   useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onUnauthorized = () => {
+      setUser(null);
+      setPermissions([]);
+      setMemoryCsrfToken('');
+    };
+    window.addEventListener('amhsms:unauthorized', onUnauthorized);
+    return () => window.removeEventListener('amhsms:unauthorized', onUnauthorized);
+  }, []);
+
+  useEffect(() => {
     const publicPaths = ['/login', '/recovery', '/apply', '/home', '/about', '/contact', '/access-denied', '/change-password'];
     if (!loading && !user && !publicPaths.includes(pathname)) {
       router.replace('/login');

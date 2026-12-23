@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
+import Link from 'next/link';
 import { Users, FileDown, Wallet, MessageSquare, CheckCircle2, CalendarCheck } from 'lucide-react';
 import { PortalShell } from '@/components/PortalShell';
 import { EmptyState, ErrorState, LoadingState, StatusBadge } from '@/components/StateViews';
@@ -46,17 +47,6 @@ export default function ParentPortalPage() {
 
   const canAccess = hasPermission('portal.parent.view') || user?.roleCode === 'PARENT';
 
-  if (!canAccess) {
-    return (
-      <div className="flex items-center justify-center min-h-[40vh] text-center px-4">
-        <div>
-          <p className="text-lg font-semibold text-slate-700">Access Denied</p>
-          <p className="text-sm text-slate-500 mt-1">This portal is for parents only.</p>
-        </div>
-      </div>
-    );
-  }
-
   // Proof of Payment form
   const [proofInvoiceId, setProofInvoiceId] = useState('');
   const [proofMethod, setProofMethod] = useState<'TELEBIRR' | 'CBE_BIRR' | 'CHAPA' | 'BANK_TRANSFER'>('TELEBIRR');
@@ -69,6 +59,10 @@ export default function ParentPortalPage() {
   const [msgBody, setMsgBody] = useState('');
 
   const load = useCallback(async () => {
+    if (!canAccess) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     setError('');
     try {
@@ -96,7 +90,7 @@ export default function ParentPortalPage() {
     } finally {
       setLoading(false);
     }
-  }, [selectedStudentId, msgTeacherId, t]);
+  }, [canAccess, selectedStudentId, msgTeacherId, t]);
 
   useEffect(() => {
     load();
@@ -170,6 +164,19 @@ export default function ParentPortalPage() {
       sum + Math.max(0, Number(inv.gross_amount_etb) - Number(inv.discount_etb) - Number(inv.paid_amount_etb)),
     0
   );
+
+  if (!canAccess) {
+    return (
+      <PortalShell>
+        <div className="flex items-center justify-center min-h-[40vh] text-center px-4">
+          <div>
+            <p className="text-lg font-semibold text-slate-700">{t('errors:FORBIDDEN')}</p>
+            <p className="text-sm text-slate-500 mt-1">{t('common:errorTitle')}</p>
+          </div>
+        </div>
+      </PortalShell>
+    );
+  }
 
   return (
     <PortalShell>
@@ -378,9 +385,18 @@ export default function ParentPortalPage() {
               </div>
 
               <div className="executive-card p-6 space-y-4 text-xs">
-                <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
-                  <MessageSquare className="w-4 h-4 text-indigo-600" /> {t('parMessageTeachersTitle')}
-                </h2>
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                    <MessageSquare className="w-4 h-4 text-indigo-600" /> {t('parMessageTeachersTitle')}
+                  </h2>
+                  <Link
+                    href="/messages"
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-indigo-50 text-indigo-700 font-semibold hover:bg-indigo-100"
+                  >
+                    <MessageSquare className="w-3.5 h-3.5" />
+                    {t('inboxOpenReplyBtn')}
+                  </Link>
+                </div>
                 <form onSubmit={sendMessage} className="space-y-2.5">
                   <select value={msgTeacherId} onChange={(e) => setMsgTeacherId(e.target.value)} className="w-full rounded-xl border border-slate-200 px-3 py-2">
                     {data.childTeachers.map((tr) => (

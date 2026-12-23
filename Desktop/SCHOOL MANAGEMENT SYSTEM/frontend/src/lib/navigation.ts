@@ -14,7 +14,7 @@ export function getPortalHomePath(permissions: string[], roleCode?: string): str
   if (roleCode === 'GOVERNANCE' && permissions.includes('portal.governance.view')) return '/portal/governance';
   if (roleCode === 'ACADEMIC_AFFAIRS' && permissions.includes('portal.academic_affairs.view')) return '/portal/academic-affairs';
   if (roleCode === 'DEPARTMENT_HEAD' && permissions.includes('portal.department.view')) return '/portal/department-head';
-  if (roleCode === 'GRADE_HEAD' && permissions.includes('portal.grade_section.view')) return '/portal/grade-section';
+  if (roleCode === 'GRADE_HEAD' && permissions.includes('portal.grade_section.view')) return '/portal/head';
   if (roleCode === 'EXAM_COORDINATOR' && permissions.includes('portal.exam.view')) return '/portal/examination';
   if (roleCode === 'ATTENDANCE_OFFICER' && permissions.includes('portal.attendance.view')) return '/portal/attendance';
   if (roleCode === 'LAB_TECHNICIAN' && permissions.includes('portal.laboratory.view')) return '/portal/laboratory';
@@ -68,6 +68,7 @@ export const PORTAL_NAV_ITEMS: NavItem[] = [
   { id: 'teacher-portal', label: 'Teacher Workbench', href: '/portal/teacher', permission: 'portal.teacher.view', iconName: 'BookOpenCheck', group: 'Operational Portals' },
   { id: 'dept-head-portal', label: 'Subject Department', href: '/portal/department-head', permission: 'portal.department.view', iconName: 'Network', group: 'Operational Portals' },
   { id: 'grade-section-portal', label: 'Grade & Section', href: '/portal/grade-section', permission: 'portal.grade_section.view', iconName: 'Layers', group: 'Operational Portals' },
+  { id: 'head-portal', label: 'Head Portal – Grade Management', href: '/portal/head', permission: 'academics.grades.verify', iconName: 'BarChart3', group: 'Operational Portals' },
   { id: 'exam-portal', label: 'Examination Portal', href: '/portal/examination', permission: 'portal.exam.view', iconName: 'ClipboardCheck', group: 'Operational Portals' },
   { id: 'attendance-portal', label: 'Attendance Command', href: '/portal/attendance', permission: 'portal.attendance.view', iconName: 'CalendarCheck', group: 'Operational Portals' },
   { id: 'timetable-portal', label: 'Timetable & Shifts', href: '/portal/timetable', permission: 'academics.timetable.view', iconName: 'CalendarDays', group: 'Operational Portals' },

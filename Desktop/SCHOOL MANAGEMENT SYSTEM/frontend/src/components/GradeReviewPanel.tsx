@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { ApiError, apiFetch } from '@/lib/api';
 import { EmptyState, LoadingState } from '@/components/StateViews';
+import { gradeLabel, sheetStatusStyle } from '@/lib/gradeUtils';
 
 interface SheetRow {
   id: string;
@@ -28,28 +29,11 @@ interface EntryRow {
   test: string | null; midterm: string | null; total: string | null;
 }
 
-function gradeLabel(total: number): string {
-  if (total >= 90) return 'A+';
-  if (total >= 85) return 'A';
-  if (total >= 80) return 'B+';
-  if (total >= 75) return 'B';
-  if (total >= 65) return 'C';
-  if (total >= 50) return 'D';
-  return 'F';
-}
-
 function statusBadge(status: string) {
-  const map: Record<string, { bg: string; text: string; label: string }> = {
-    DRAFT:        { bg: 'bg-slate-100',   text: 'text-slate-600',   label: 'Draft' },
-    SUBMITTED:    { bg: 'bg-blue-100',    text: 'text-blue-700',    label: 'Submitted' },
-    UNDER_REVIEW: { bg: 'bg-amber-100',   text: 'text-amber-700',   label: 'Under Review' },
-    APPROVED:     { bg: 'bg-emerald-100', text: 'text-emerald-700', label: 'Approved' },
-    RETURNED:     { bg: 'bg-rose-100',    text: 'text-rose-700',    label: 'Returned' },
-  };
-  const s = map[status] ?? map['DRAFT']!;
+  const { bg, text, label } = sheetStatusStyle(status);
   return (
-    <span className={`inline-flex items-center gap-1 text-xs font-semibold px-2 py-0.5 rounded-full ${s.bg} ${s.text}`}>
-      {s.label}
+    <span className={`inline-flex items-center gap-1 text-xs font-semibold px-2 py-0.5 rounded-full ${bg} ${text}`}>
+      {label}
     </span>
   );
 }
