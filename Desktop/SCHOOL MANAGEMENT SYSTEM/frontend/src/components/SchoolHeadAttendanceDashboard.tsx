@@ -151,6 +151,18 @@ export function SchoolHeadAttendanceDashboard({
   const [error, setError] = useState('');
   const [exportingSectionId, setExportingSectionId] = useState<string | null>(null);
   const [activeAlertPanel, setActiveAlertPanel] = useState<'50pct' | 'pending' | 'repeated'>('50pct');
+  const [classGradeFilter, setClassGradeFilter] = useState('');
+  const [classSearch, setClassSearch] = useState('');
+
+  const filteredComparison = React.useMemo(() => {
+    const list = dashboard?.classComparison ?? [];
+    const q = classSearch.trim().toLowerCase();
+    return list.filter((c) => {
+      if (classGradeFilter && !c.gradeName.toLowerCase().includes(`grade ${classGradeFilter}`)) return false;
+      if (q && !c.label.toLowerCase().includes(q) && !c.sectionName.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [dashboard?.classComparison, classGradeFilter, classSearch]);
 
   useEffect(() => {
     if (initialData) {
@@ -357,7 +369,7 @@ export function SchoolHeadAttendanceDashboard({
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
                 {/* Class Comparison */}
                 <div className="lg:col-span-6 rounded-xl border border-slate-200 p-4 space-y-3 bg-slate-50/50">
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <h3 className="text-sm font-bold text-slate-900">Class Comparison</h3>
                     <span className="text-[11px] text-slate-500">
                       {dashboard.classComparison.filter((c) => c.submissionStatus === 'SUBMITTED').length} /{' '}
@@ -365,8 +377,29 @@ export function SchoolHeadAttendanceDashboard({
                     </span>
                   </div>
 
+                  <div className="flex flex-wrap gap-2 text-xs">
+                    <input
+                      type="text"
+                      value={classSearch}
+                      onChange={(e) => setClassSearch(e.target.value)}
+                      placeholder="Filter class (e.g. 9A, 12N-B)..."
+                      className="flex-1 min-w-[140px] rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs"
+                    />
+                    <select
+                      value={classGradeFilter}
+                      onChange={(e) => setClassGradeFilter(e.target.value)}
+                      className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs"
+                    >
+                      <option value="">All Grades ({dashboard.classComparison.length})</option>
+                      <option value="9">Grade 9</option>
+                      <option value="10">Grade 10</option>
+                      <option value="11">Grade 11</option>
+                      <option value="12">Grade 12</option>
+                    </select>
+                  </div>
+
                   <div className="space-y-2.5 max-h-64 overflow-y-auto pr-1">
-                    {dashboard.classComparison.map((cls, idx) => {
+                    {filteredComparison.map((cls, idx) => {
                       const barColor = BAR_COLORS[idx % BAR_COLORS.length]!;
                       return (
                         <div key={cls.sectionId} className="space-y-1">
@@ -568,11 +601,13 @@ export function SchoolHeadAttendanceDashboard({
               <span className="font-bold text-sm flex items-center gap-2">
                 <FileText className="w-4 h-4 text-blue-200" /> Class-Wise Reports
               </span>
-              <span className="text-[11px] text-blue-100">{dashboard.classComparison.length} classes</span>
+              <span className="text-[11px] text-blue-100">
+                {filteredComparison.length} of {dashboard.classComparison.length} classes
+              </span>
             </div>
-            <div className="overflow-x-auto flex-1">
+            <div className="overflow-x-auto max-h-72 overflow-y-auto flex-1">
               <table className="w-full text-xs">
-                <thead className="bg-slate-50 text-slate-600 font-bold border-b border-slate-200">
+                <thead className="sticky top-0 bg-slate-50 text-slate-600 font-bold border-b border-slate-200">
                   <tr>
                     <th className="px-3 py-2 text-left">Class</th>
                     <th className="px-2 py-2 text-right">Present</th>
@@ -583,7 +618,7 @@ export function SchoolHeadAttendanceDashboard({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {dashboard.classComparison.map((c) => (
+                  {filteredComparison.map((c) => (
                     <tr key={c.sectionId} className="hover:bg-slate-50">
                       <td className="px-3 py-2 font-semibold text-slate-800">{c.label}</td>
                       <td className="px-2 py-2 text-right text-emerald-700 font-semibold">{c.present}</td>

@@ -1,9 +1,10 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
+import Link from 'next/link';
 import {
   Users, GraduationCap, CalendarCheck, Wallet, ShieldCheck,
-  CheckSquare, TrendingUp, AlertCircle, Building2, FileText,
+  CheckSquare, TrendingUp, AlertCircle, Building2, FileText, BookOpen,
 } from 'lucide-react';
 import { PortalShell } from '@/components/PortalShell';
 import { KpiCard } from '@/components/KpiCard';
@@ -31,6 +32,12 @@ interface DirectorOverview {
     openSecurityAlerts: number;
     budgetUtilizationPct: string;
     activeAnnouncements: number;
+  };
+  academicStructure?: {
+    totalClasses: number;
+    totalSubjects: number;
+    totalAssignments: number;
+    grades: Array<{ level: number; name: string; stream: string; sections_count: number }>;
   };
   attendanceDashboard?: SchoolHeadAttendanceData;
   recentAnnouncements: Array<{ id: string; title: string; priority: string; created_at: string }>;
@@ -91,6 +98,39 @@ export default function DirectorPortalPage() {
               <KpiCard icon={<Wallet className="w-4 h-4" />} title="Budget Utilization" value={`${data.kpis.budgetUtilizationPct}%`} tone="emerald" />
               <KpiCard icon={<AlertCircle className="w-4 h-4" />} title="Active Announcements" value={String(data.kpis.activeAnnouncements)} tone="sky" />
             </div>
+
+            {data.academicStructure && (
+              <div className="executive-card p-5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                      <BookOpen className="w-4 h-4 text-indigo-600" />
+                      Ethiopian MoE Curriculum &amp; {data.academicStructure.totalClasses}-Class Overview
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      {data.academicStructure.totalClasses} classes across Grades 9–12 &bull; {data.academicStructure.totalSubjects} Ethiopian subject offerings &bull; {data.academicStructure.totalAssignments.toLocaleString()} teacher-subject allocations
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-2 text-xs">
+                    <Link href="/academics" className="px-3 py-1.5 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700 transition">
+                      Manage Subjects &amp; Assignments
+                    </Link>
+                    <Link href="/portal/grade-section" className="px-3 py-1.5 rounded-lg bg-slate-100 text-slate-800 font-semibold hover:bg-slate-200 transition">
+                      View All {data.academicStructure.totalClasses} Classes
+                    </Link>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs">
+                  {data.academicStructure.grades.map((g) => (
+                    <div key={`${g.level}-${g.stream}`} className="rounded-xl border border-slate-100 bg-slate-50 px-3 py-2.5">
+                      <div className="font-bold text-slate-900">{g.name}</div>
+                      <div className="text-[11px] text-slate-500">{g.stream}</div>
+                      <div className="mt-1 text-xs font-extrabold text-indigo-700">{g.sections_count} classes</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* Joined Live School Head Attendance Dashboard */}
             <SchoolHeadAttendanceDashboard
@@ -186,7 +226,7 @@ export default function DirectorPortalPage() {
               </div>
             </div>
 
-            <WorkflowInboxPanel defaultWorkflowType="DIRECTOR_APPROVAL" workflowLabel="Director Workflow" />
+            <WorkflowInboxPanel defaultWorkflowType="DIRECTOR_TO_DEPARTMENT" workflowLabel="Executive Directive / Department Workflow" />
 
             {/* Grade Review Section */}
             <div className="executive-card p-6">

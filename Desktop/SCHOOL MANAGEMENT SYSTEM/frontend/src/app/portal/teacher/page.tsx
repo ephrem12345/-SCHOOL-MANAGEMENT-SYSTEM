@@ -34,7 +34,9 @@ import { SemesterMarksView } from '@/components/teacher/SemesterMarksView';
 
 interface AssignedClass {
   id: string; section_id: string; section_name: string; grade_name: string;
+  grade_level?: number; grade_stream?: string;
   subject_id: string; subject_name: string; subject_code: string;
+  subject_stream_label?: string; periods_per_week?: number;
   is_homeroom: boolean; enrolled_count: number;
 }
 type RosterStudent = RosterStudentItem;
@@ -56,11 +58,18 @@ interface MaterialRow {
   content_summary: string; resource_url: string | null; grade_name: string;
   subject_name: string; teacher_name: string; created_at: string;
 }
-interface MetaSubject { id: string; code: string; name: string; grade_level: number; }
-interface MetaSection { id: string; name: string; grade_id: string; grade_name: string; }
+interface MetaSubject {
+  id: string; code: string; name: string; grade_level: number;
+  department_name?: string; stream_category?: string; stream_label?: string; periods_per_week?: number;
+}
+interface MetaSection {
+  id: string; name: string; grade_id: string; grade_name: string;
+  level?: number; stream?: string; capacity?: number; enrolled_count?: number; homeroom_teacher_name?: string | null;
+}
 interface TeacherPortalData {
   teacherProfile: { id: string; employee_code: string; full_name: string } | null;
   assignedClasses: AssignedClass[];
+  schoolAcademicSummary?: { totalClasses: number; totalSubjects: number; totalAssignments: number };
   timetable: Array<{ id: string; day_of_week: string; period_number: number; ethiopian_time_label: string; section_name: string; subject_name: string; room_code: string }>;
   assessments: AssessmentRow[];
   assignments: Array<{ id: string; title: string; section_name: string; subject_name: string; due_date: string; max_points: string; submission_count: number }>;
@@ -224,6 +233,8 @@ export default function TeacherPortalPage() {
   const [matUrl, setMatUrl] = useState('');
   const [metaSubjects, setMetaSubjects] = useState<MetaSubject[]>([]);
   const [metaSections, setMetaSections] = useState<MetaSection[]>([]);
+  const [catalogGradeFilter, setCatalogGradeFilter] = useState('');
+  const [catalogSearch, setCatalogSearch] = useState('');
 
   // Lesson plan state
   const [lpUnit, setLpUnit] = useState('');
@@ -235,10 +246,16 @@ export default function TeacherPortalPage() {
 
   // Messaging state
   const [msgContacts, setMsgContacts] = useState<Array<{ user_id: string; full_name: string; role_code: string; context: string }>>([]);
-  const [messages, setMessages] = useState<Array<{ id: string; sender_name: string; recipient_name: string; subject: string; body: string; created_at: string }>>([]);
+  const [messages, setMessages] = useState<Array<{ id: string; sender_user_id?: string; sender_name: string; sender_role?: string; recipient_name: string; recipient_role?: string; subject: string; body: string; created_at: string }>>([]);
   const [msgTo, setMsgTo] = useState('');
   const [msgSubj, setMsgSubj] = useState('');
   const [msgBody, setMsgBody] = useState('');
+  const [msgError, setMsgError] = useState('');
+  const [activeThread, setActiveThread] = useState<Array<{ id: string; sender_id: string; sender_name: string; sender_role: string; body: string; created_at: string }> | null>(null);
+  const [activeThreadRootId, setActiveThreadRootId] = useState<string | null>(null);
+  const [threadLoading, setThreadLoading] = useState(false);
+  const [replyText, setReplyText] = useState('');
+  const [replySending, setReplySending] = useState(false);
 
   // ─── Loaders ──────────────────────────────────────────────────────────────
 
@@ -251,7 +268,10 @@ export default function TeacherPortalPage() {
     try {
       const [portalRes, msgRes, lpRes, matRes, metaRes] = await Promise.all([
         apiFetch<TeacherPortalData>('/portals/teacher'),
-        apiFetch<{ contacts: typeof msgContacts; messages: typeof messages }>('/portals/messages').catch(() => ({ contacts: [], messages: [] })),
+        apiFetch<{ contacts: typeof msgContacts; messages: typeof messages }>('/portals/messages').catch((err) => {
+          setMsgError(err instanceof ApiError ? err.message : 'Unable to load messages.');
+          return { contacts: [], messages: [] };
+        }),
         apiFetch<{ lessonPlans: LessonPlanRow[] }>('/academics/lesson-plans').catch(() => ({ lessonPlans: [] })),
         apiFetch<{ materials: MaterialRow[] }>('/academics/materials').catch(() => ({ materials: [] })),
         apiFetch<{ sections: MetaSection[]; subjects: MetaSubject[] }>('/academics/meta').catch(() => ({ sections: [], subjects: [] })),
@@ -486,13 +506,29 @@ export default function TeacherPortalPage() {
 
   const saveMarks = async () => {
     if (!activeAssessment) return;
-    const entries = marksRoster.filter((m) => scoreInputs[m.student_id] !== '' && scoreInputs[m.student_id] !== undefined).map((m) => ({ studentId: m.student_id, score: Number(scoreInputs[m.student_id]) }));
-    if (entries.length === 0) return;
+    setError('');
+    setNotice('');
+    const maxScore = Number(activeAssessment.max_score);
+    const entries = marksRoster
+      .filter((m) => scoreInputs[m.student_id] !== '' && scoreInputs[m.student_id] !== undefined)
+      .map((m) => ({ studentId: m.student_id, fullName: m.full_name, score: Number(scoreInputs[m.student_id]) }));
+    if (entries.length === 0) {
+      setError('Enter at least one student score before saving.');
+      return;
+    }
+    const invalid = entries.find((e) => !Number.isFinite(e.score) || e.score < 0 || e.score > maxScore);
+    if (invalid) {
+      setError(`${invalid.fullName}: score must be between 0 and ${maxScore}.`);
+      return;
+    }
     try {
-      const res = await apiFetch<{ recorded: number }>(`/academics/gradebook/assessments/${activeAssessment.id}/marks`, { method: 'POST', body: JSON.stringify({ entries }) });
+      const res = await apiFetch<{ recorded: number }>(`/academics/gradebook/assessments/${activeAssessment.id}/marks`, {
+        method: 'POST',
+        body: JSON.stringify({ entries: entries.map(({ studentId, score }) => ({ studentId, score })) }),
+      });
       setNotice(`Marks saved (${res.recorded} entries).`);
       await loadPortal(); await openMarksDrawer(activeAssessment);
-    } catch (err) { setError(err instanceof ApiError ? err.message : t('common:loadFailed')); }
+    } catch (err) { setError(err instanceof ApiError ? (err.detail || err.message) : t('common:loadFailed')); }
   };
 
   const createHomework = async (e: React.FormEvent) => {
@@ -517,12 +553,53 @@ export default function TeacherPortalPage() {
 
   const sendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
+    setMsgError('');
     try {
       await apiFetch('/portals/messages', { method: 'POST', body: JSON.stringify({ recipientUserId: msgTo, subject: msgSubj, body: msgBody }) });
       setMsgSubj(''); setMsgBody('');
       setNotice('Message sent.');
       await loadPortal();
-    } catch (err) { setError(err instanceof ApiError ? err.message : t('common:loadFailed')); }
+    } catch (err) {
+      setMsgError(err instanceof ApiError ? err.message : t('common:loadFailed'));
+    }
+  };
+
+  const openMsgThread = async (msgId: string) => {
+    setThreadLoading(true);
+    setMsgError('');
+    setReplyText('');
+    try {
+      const res = await apiFetch<{ thread: NonNullable<typeof activeThread>; rootId: string }>(
+        `/portals/messages/${msgId}/thread`
+      );
+      setActiveThread(res.thread);
+      setActiveThreadRootId(res.rootId);
+    } catch (err) {
+      setMsgError(err instanceof ApiError ? err.message : t('common:loadFailed'));
+    } finally {
+      setThreadLoading(false);
+    }
+  };
+
+  const sendMsgReply = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeThreadRootId || replyText.trim().length < 2) return;
+    setReplySending(true);
+    setMsgError('');
+    try {
+      await apiFetch('/portals/messages/reply', {
+        method: 'POST',
+        body: JSON.stringify({ parentMessageId: activeThreadRootId, body: replyText.trim() }),
+      });
+      setReplyText('');
+      setNotice('Reply sent.');
+      await openMsgThread(activeThreadRootId);
+      await loadPortal();
+    } catch (err) {
+      setMsgError(err instanceof ApiError ? err.message : t('common:loadFailed'));
+    } finally {
+      setReplySending(false);
+    }
   };
 
   const handleCreateMaterial = async (e: React.FormEvent) => {
@@ -699,10 +776,18 @@ export default function TeacherPortalPage() {
           </div>
 
           {/* KPI row */}
-          <div className="grid grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             {[
-              { label: 'My Students', value: totalStudents, sub: `${uniqueSections.length} section${uniqueSections.length !== 1 ? 's' : ''}`, icon: Users, bg: 'bg-blue-500' },
-              { label: 'My Classes', value: uniqueSections.length, sub: uniqueSections.map((s) => s.section_name).join(', '), icon: GraduationCap, bg: 'bg-teal-500' },
+              { label: 'My Students', value: totalStudents, sub: `${uniqueSections.length} assigned class${uniqueSections.length !== 1 ? 'es' : ''}`, icon: Users, bg: 'bg-blue-500' },
+              {
+                label: 'My Classes & Subjects',
+                value: data.assignedClasses.length,
+                sub: data.schoolAcademicSummary
+                  ? `School Total: ${data.schoolAcademicSummary.totalClasses} classes • ${data.schoolAcademicSummary.totalSubjects} MoE subjects`
+                  : uniqueSections.map((s) => s.section_name).join(', '),
+                icon: GraduationCap,
+                bg: 'bg-teal-500',
+              },
               { label: 'Pending Tasks', value: (data.assessments.filter((a) => a.status === 'DRAFT').length) + (data.atRiskStudents.length), sub: 'View Details →', icon: Bell, bg: 'bg-purple-600' },
             ].map((kpi) => {
               const K = kpi.icon;
@@ -832,35 +917,142 @@ export default function TeacherPortalPage() {
             </div>
           )}
 
-          {/* Subjects list */}
+          {/* Subjects list + School-wide Ethiopian MoE Curriculum & 100-Class Directory */}
           {activeTab === 'teaching' || activeTab === 'my-classes' ? (
-            <div className="rounded-2xl bg-white border border-slate-100 shadow-sm p-5">
-              <h2 className="font-bold text-slate-900 mb-4 flex items-center gap-2"><BookOpen className="w-4 h-4 text-indigo-600" /> My Assigned Subjects & Classes</h2>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {data.assignedClasses.map((c) => (
-                  <div key={c.id} className="p-4 rounded-xl bg-slate-50 border border-slate-100 flex items-start justify-between gap-3">
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="font-semibold text-slate-900 text-sm">{c.subject_name}</span>
-                        <span className="text-xs text-indigo-600 font-bold bg-indigo-50 px-2 py-0.5 rounded-full">{c.subject_code}</span>
+            <>
+              <div className="rounded-2xl bg-white border border-slate-100 shadow-sm p-5">
+                <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+                  <h2 className="font-bold text-slate-900 flex items-center gap-2">
+                    <BookOpen className="w-4 h-4 text-indigo-600" />
+                    My Assigned Subjects &amp; Classes ({data.assignedClasses.length})
+                  </h2>
+                  <span className="text-xs text-slate-500">
+                    {subjects.length} Ethiopian Curriculum Subject{subjects.length !== 1 ? 's' : ''} &bull; {uniqueSections.length} Section{uniqueSections.length !== 1 ? 's' : ''}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {data.assignedClasses.map((c) => (
+                    <div key={c.id} className="p-4 rounded-xl bg-slate-50 border border-slate-100 flex items-start justify-between gap-3">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-semibold text-slate-900 text-sm">{c.subject_name}</span>
+                          <span className="text-xs text-indigo-600 font-bold bg-indigo-50 px-2 py-0.5 rounded-full">{c.subject_code}</span>
+                          {c.subject_stream_label && (
+                            <span className="text-[10px] font-medium text-slate-600 bg-white border border-slate-200 px-2 py-0.5 rounded-full">
+                              {c.subject_stream_label}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-xs text-slate-500 mt-1">
+                          {c.grade_name} · {c.section_name} · {c.enrolled_count} students{c.periods_per_week ? ` · ${c.periods_per_week} periods/wk` : ''}
+                        </div>
+                        {c.is_homeroom && <span className="mt-1 inline-block text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full">Homeroom</span>}
                       </div>
-                      <div className="text-xs text-slate-500 mt-1">{c.grade_name} · {c.section_name} · {c.enrolled_count} students</div>
-                      {c.is_homeroom && <span className="mt-1 inline-block text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full">Homeroom</span>}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAttSectionId(c.section_id);
+                          navigate('attendance');
+                        }}
+                        className="shrink-0 px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-semibold"
+                      >
+                        Attendance
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setAttSectionId(c.section_id);
-                        navigate('attendance');
-                      }}
-                      className="shrink-0 px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-semibold"
-                    >
-                      Attendance
-                    </button>
-                  </div>
-                ))}
+                  ))}
+                </div>
               </div>
-            </div>
+
+              {(metaSubjects.length > 0 || metaSections.length > 0) && (
+                <div className="rounded-2xl bg-white border border-slate-100 shadow-sm p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h2 className="font-bold text-slate-900 flex items-center gap-2">
+                        <GraduationCap className="w-4 h-4 text-emerald-600" />
+                        Ethiopian MoE Curriculum &amp; School Classes Directory ({metaSections.length} Classes • {metaSubjects.length} Subjects)
+                      </h2>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        School-wide Grade 9–12 classes &amp; Ethiopian Ministry of Education subject standards synchronized with School Head Portal
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap gap-2 text-xs">
+                      <input
+                        type="text"
+                        value={catalogSearch}
+                        onChange={(e) => setCatalogSearch(e.target.value)}
+                        placeholder="Filter subject or class..."
+                        className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs"
+                      />
+                      <select
+                        value={catalogGradeFilter}
+                        onChange={(e) => setCatalogGradeFilter(e.target.value)}
+                        className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+                      >
+                        <option value="">All Grades (9–12)</option>
+                        <option value="9">Grade 9</option>
+                        <option value="10">Grade 10</option>
+                        <option value="11">Grade 11</option>
+                        <option value="12">Grade 12</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                    <div className="border border-slate-100 rounded-xl p-3 space-y-2">
+                      <div className="text-xs font-bold text-slate-700">
+                        Ethiopian Curriculum Subjects
+                      </div>
+                      <div className="max-h-64 overflow-y-auto divide-y divide-slate-100 text-xs">
+                        {metaSubjects
+                          .filter((s) => {
+                            if (catalogGradeFilter && String(s.grade_level) !== catalogGradeFilter) return false;
+                            const q = catalogSearch.trim().toLowerCase();
+                            if (q && !s.name.toLowerCase().includes(q) && !s.code.toLowerCase().includes(q)) return false;
+                            return true;
+                          })
+                          .map((s) => (
+                            <div key={s.id} className="py-2 flex items-center justify-between gap-2">
+                              <div>
+                                <span className="font-semibold text-slate-900">{s.name}</span>
+                                <span className="ml-2 font-mono text-[11px] text-indigo-700">{s.code}</span>
+                              </div>
+                              <span className="text-[10px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">
+                                {s.stream_label ?? `G${s.grade_level}`}
+                              </span>
+                            </div>
+                          ))}
+                      </div>
+                    </div>
+
+                    <div className="border border-slate-100 rounded-xl p-3 space-y-2">
+                      <div className="text-xs font-bold text-slate-700">
+                        School Classes / Sections ({metaSections.length})
+                      </div>
+                      <div className="max-h-64 overflow-y-auto divide-y divide-slate-100 text-xs">
+                        {metaSections
+                          .filter((sec) => {
+                            if (catalogGradeFilter && String(sec.level ?? '') !== catalogGradeFilter && !sec.grade_name.includes(`Grade ${catalogGradeFilter}`)) return false;
+                            const q = catalogSearch.trim().toLowerCase();
+                            if (q && !sec.name.toLowerCase().includes(q) && !sec.grade_name.toLowerCase().includes(q)) return false;
+                            return true;
+                          })
+                          .map((sec) => (
+                            <div key={sec.id} className="py-2 flex items-center justify-between gap-2">
+                              <div>
+                                <span className="font-bold text-indigo-700">{sec.name}</span>
+                                <span className="ml-2 text-slate-600">{sec.grade_name}{sec.stream ? ` (${sec.stream})` : ''}</span>
+                              </div>
+                              <span className="text-[11px] text-slate-500">
+                                {sec.homeroom_teacher_name || 'Assigned'}
+                              </span>
+                            </div>
+                          ))}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </>
           ) : null}
         </div>
       );
@@ -926,6 +1118,7 @@ export default function TeacherPortalPage() {
       return (
         <SemesterMarksView
           key={defaultSemester}
+          defaultSemester={defaultSemester}
           assignedClasses={data.assignedClasses}
         />
       );
@@ -1313,16 +1506,86 @@ export default function TeacherPortalPage() {
             <button type="submit" className="px-4 py-2.5 rounded-xl bg-indigo-600 text-white font-semibold text-sm hover:bg-indigo-700">Send Message</button>
           </form>
           <div className="rounded-2xl bg-white border border-slate-100 shadow-sm p-6 space-y-3">
-            <h2 className="font-bold text-slate-900">Message History</h2>
-            <div className="space-y-3 max-h-96 overflow-y-auto">
-              {messages.length === 0 ? <EmptyState message="No messages yet." /> : messages.map((m) => (
-                <div key={m.id} className="p-3 rounded-xl bg-slate-50 border border-slate-100">
-                  <div className="font-semibold text-sm text-slate-900">{m.subject}</div>
-                  <div className="text-xs text-slate-500 mt-0.5">{m.sender_name} → {m.recipient_name}</div>
-                  <p className="text-sm text-slate-700 mt-1">{m.body}</p>
-                </div>
-              ))}
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-bold text-slate-900">Message History</h2>
+              <a href="/messages" className="text-xs font-semibold text-indigo-600 hover:underline">
+                Full Inbox &rarr;
+              </a>
             </div>
+            {msgError && (
+              <div className="rounded-xl bg-rose-50 border border-rose-200 px-3 py-2 text-xs text-rose-800">
+                {msgError}
+              </div>
+            )}
+            {activeThread ? (
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <button
+                    type="button"
+                    onClick={() => { setActiveThread(null); setActiveThreadRootId(null); setReplyText(''); }}
+                    className="text-xs font-semibold text-indigo-600 hover:underline"
+                  >
+                    &larr; Back to Message History
+                  </button>
+                  <span className="text-[11px] text-slate-400">{activeThread.length} messages</span>
+                </div>
+                {threadLoading ? (
+                  <LoadingState />
+                ) : (
+                  <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                    {activeThread.map((tm) => {
+                      const isMe = tm.sender_id === user?.id;
+                      return (
+                        <div key={tm.id} className={`p-3 rounded-xl text-xs ${isMe ? 'bg-indigo-600 text-white ml-6' : 'bg-slate-50 border border-slate-200 text-slate-900 mr-6'}`}>
+                          <div className={`font-semibold mb-1 ${isMe ? 'text-indigo-200' : 'text-indigo-700'}`}>
+                            {tm.sender_name} ({tm.sender_role})
+                          </div>
+                          <p className="whitespace-pre-wrap">{tm.body}</p>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+                <form onSubmit={sendMsgReply} className="flex gap-2 pt-2 border-t border-slate-100">
+                  <input
+                    type="text"
+                    required
+                    minLength={2}
+                    maxLength={2000}
+                    value={replyText}
+                    onChange={(e) => setReplyText(e.target.value)}
+                    placeholder="Write your reply..."
+                    className="flex-1 rounded-xl border border-slate-200 px-3 py-2 text-xs"
+                  />
+                  <button
+                    type="submit"
+                    disabled={replySending || replyText.trim().length < 2}
+                    className="px-3.5 py-2 rounded-xl bg-indigo-600 text-white text-xs font-semibold hover:bg-indigo-700 disabled:opacity-50"
+                  >
+                    {replySending ? 'Sending...' : 'Send Reply'}
+                  </button>
+                </form>
+              </div>
+            ) : (
+              <div className="space-y-3 max-h-96 overflow-y-auto">
+                {messages.length === 0 ? <EmptyState message="No messages yet." /> : messages.map((m) => (
+                  <div key={m.id} className="p-3 rounded-xl bg-slate-50 border border-slate-100 flex items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="font-semibold text-sm text-slate-900">{m.subject}</div>
+                      <div className="text-xs text-slate-500 mt-0.5">{m.sender_name} → {m.recipient_name}</div>
+                      <p className="text-sm text-slate-700 mt-1">{m.body}</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void openMsgThread(m.id)}
+                      className="shrink-0 px-3 py-1.5 rounded-lg bg-indigo-50 text-indigo-700 text-xs font-semibold hover:bg-indigo-100"
+                    >
+                      Open Reply
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       );

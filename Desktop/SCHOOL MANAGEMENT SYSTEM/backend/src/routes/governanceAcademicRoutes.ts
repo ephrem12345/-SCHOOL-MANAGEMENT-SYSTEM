@@ -431,28 +431,59 @@ export function createGovernanceAcademicRouter(dbProvider: () => Promise<DbClien
   router.get('/grades-sections/overview', requirePermission('portal.grade_section.view'), async (req, res, next) => {
     try {
       const db = await dbProvider();
-      const q = parseListQuery(req.query as Record<string, unknown>, {
-        name: 'sec.name',
-        enrolled: 'sec.enrolled_count',
-      }, 'name', 'ASC');
+      const raw = req.query as Record<string, unknown>;
+      const q = parseListQuery(
+        { limit: raw.limit ?? '100', ...raw },
+        {
+          grade: 'g.level',
+          name: 'sec.name',
+          enrolled: 'sec.enrolled_count',
+        },
+        'grade',
+        'ASC'
+      );
       const gradeFilter = typeof req.query.gradeLevel === 'string' && req.query.gradeLevel ? Number(req.query.gradeLevel) : null;
+      const streamFilter = typeof req.query.stream === 'string' && req.query.stream.trim() ? req.query.stream.trim() : null;
       const conds = ['sec.school_id = $1'];
       const params: unknown[] = [req.auth!.schoolId];
       if (gradeFilter && Number.isFinite(gradeFilter)) {
         params.push(gradeFilter);
         conds.push(`g.level = $${params.length}`);
       }
-      const [sectionsRes, atRiskRes] = await Promise.all([
+      if (streamFilter) {
+        params.push(streamFilter);
+        conds.push(`g.stream = $${params.length}`);
+      }
+      if (q.searchPattern) {
+        params.push(q.searchPattern);
+        conds.push(`(sec.name ILIKE $${params.length} OR g.name ILIKE $${params.length} OR COALESCE(ts.full_name, '') ILIKE $${params.length})`);
+      }
+      const whereClause = conds.join(' AND ');
+      const [sectionsRes, countRes, gradesRes, atRiskRes] = await Promise.all([
         db.query(
           `SELECT sec.*, g.name AS grade_name, g.level AS grade_level, g.stream,
-                  ts.full_name AS homeroom_teacher_name
+                  ts.full_name AS homeroom_teacher_name,
+                  (SELECT COUNT(*)::int FROM teacher_subject_assignments tsa WHERE tsa.section_id = sec.id) AS assigned_subjects_count
            FROM sections sec
            JOIN grades g ON g.id = sec.grade_id
            LEFT JOIN teachers_staff ts ON ts.id = sec.homeroom_teacher_id
-           WHERE ${conds.join(' AND ')}
-           ORDER BY ${q.sortColumn} ${q.sortDir}
+           WHERE ${whereClause}
+           ORDER BY ${q.sortColumn} ${q.sortDir}, sec.name ASC
            LIMIT ${q.limit} OFFSET ${q.offset}`,
           params
+        ),
+        db.query<{ c: string }>(
+          `SELECT COUNT(*)::text AS c
+           FROM sections sec
+           JOIN grades g ON g.id = sec.grade_id
+           LEFT JOIN teachers_staff ts ON ts.id = sec.homeroom_teacher_id
+           WHERE ${whereClause}`,
+          params
+        ),
+        db.query(
+          `SELECT id, level, name, stream, sections_count
+           FROM grades WHERE school_id = $1 ORDER BY level ASC, stream ASC`,
+          [req.auth!.schoolId]
         ),
         db.query(
           `SELECT s.id, s.student_code, s.full_name, sec.name AS section_name, g.level AS grade_level,
@@ -465,10 +496,12 @@ export function createGovernanceAcademicRouter(dbProvider: () => Promise<DbClien
           [req.auth!.schoolId]
         ),
       ]);
+      const total = Number(countRes.rows[0]?.c ?? sectionsRes.rows.length);
       res.json({
+        grades: gradesRes.rows,
         sections: sectionsRes.rows,
         atRiskStudents: atRiskRes.rows,
-        pagination: buildPaginationMeta(q.page, q.limit, sectionsRes.rows.length),
+        pagination: buildPaginationMeta(q.page, q.limit, total),
       });
     } catch (err) {
       next(err);

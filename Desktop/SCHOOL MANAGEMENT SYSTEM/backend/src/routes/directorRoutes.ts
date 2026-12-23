@@ -8,6 +8,7 @@ import {
   normalizeHeadSessionFilter,
 } from '../services/attendanceDashboardService.js';
 import { formatAddisAbabaTimestamp } from '../utils/ethiopianCalendar.js';
+import { getSubjectCurriculumMetadata } from '../utils/ethiopianCurriculum.js';
 
 const DOMAIN_PERMISSION_MAP: Record<string, string> = {
   GOVERNANCE: 'governance.view',
@@ -311,14 +312,32 @@ export function createDirectorRouter(dbProvider: () => Promise<DbClient>) {
       const db = await dbProvider();
       const schoolId = req.auth!.schoolId;
 
-      const [grades, subjects, riskStudents, teacherWorkload, deptPerf] = await Promise.all([
+      const [grades, subjects, sections, departments, teachers, riskStudents, teacherWorkload, deptPerf, assignCountRes] = await Promise.all([
         db.query(`SELECT * FROM grades WHERE school_id = $1 ORDER BY level ASC, stream ASC`, [schoolId]),
-        db.query(
+        db.query<{ id: string; code: string; name: string; department_id: string; department_name: string; grade_level: number; pass_rate: string; avg_score: string; continuous_assessment_progress: string }>(
           `SELECT s.*, d.name AS department_name
            FROM subjects s
            JOIN departments d ON d.id = s.department_id
            WHERE s.school_id = $1
            ORDER BY s.grade_level ASC, s.name ASC`,
+          [schoolId]
+        ),
+        db.query(
+          `SELECT sec.id, sec.name, sec.capacity, sec.enrolled_count, g.level, g.name AS grade_name, g.stream,
+                  ts.full_name AS homeroom_teacher_name,
+                  (SELECT COUNT(*)::int FROM teacher_subject_assignments tsa WHERE tsa.section_id = sec.id) AS assigned_subjects_count
+           FROM sections sec
+           JOIN grades g ON g.id = sec.grade_id
+           LEFT JOIN teachers_staff ts ON ts.id = sec.homeroom_teacher_id
+           WHERE sec.school_id = $1
+           ORDER BY g.level ASC, sec.name ASC`,
+          [schoolId]
+        ),
+        db.query(`SELECT id, code, name FROM departments WHERE school_id = $1 ORDER BY name ASC`, [schoolId]),
+        db.query(
+          `SELECT id, employee_code, full_name FROM teachers_staff
+           WHERE school_id = $1 AND staff_category = 'TEACHER' AND status = 'ACTIVE'
+           ORDER BY full_name ASC`,
           [schoolId]
         ),
         db.query(
@@ -348,15 +367,165 @@ export function createDirectorRouter(dbProvider: () => Promise<DbClient>) {
            ORDER BY performance_score DESC`,
           [schoolId]
         ),
+        db.query<{ c: string }>(
+          `SELECT COUNT(*)::text AS c FROM teacher_subject_assignments WHERE school_id = $1`,
+          [schoolId]
+        ),
       ]);
+
+      const enrichedSubjects = subjects.rows.map((s) => {
+        const meta = getSubjectCurriculumMetadata(s.code);
+        return {
+          ...s,
+          streamCategory: meta.streamCategory,
+          streamLabel: meta.streamLabel,
+          periodsPerWeek: meta.periodsPerWeek,
+        };
+      });
 
       res.json({
         grades: grades.rows,
-        subjects: subjects.rows,
+        subjects: enrichedSubjects,
+        sections: sections.rows,
+        departments: departments.rows,
+        teachers: teachers.rows,
+        summary: {
+          totalClasses: sections.rows.length,
+          totalSubjects: enrichedSubjects.length,
+          totalAssignments: Number(assignCountRes.rows[0]?.c ?? 0),
+        },
         atRiskStudents: riskStudents.rows,
         teacherWorkload: teacherWorkload.rows,
         departmentPerformance: deptPerf.rows,
       });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/subjects', requirePermission('academics.curriculum.manage'), async (req, res, next) => {
+    try {
+      const schema = z.object({
+        code: z.string().trim().min(2).max(20).transform((v) => v.toUpperCase()),
+        name: z.string().trim().min(2).max(90),
+        departmentId: z.string().uuid(),
+        gradeLevel: z.number().int().min(9).max(12),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        const msg = parsed.error.issues.map((i) => `${i.path.join('.') || 'subject'}: ${i.message}`).join('; ');
+        res.status(400).json({ error: msg, code: 'VALIDATION_ERROR', detail: msg });
+        return;
+      }
+
+      const db = await dbProvider();
+      const auth = req.auth!;
+      const d = parsed.data;
+      const meta = getClientMeta(req);
+
+      const deptCheck = await db.query(
+        `SELECT id FROM departments WHERE id = $1 AND school_id = $2`,
+        [d.departmentId, auth.schoolId]
+      );
+      if (!deptCheck.rows[0]) {
+        res.status(400).json({ error: 'Invalid department selected.', code: 'VALIDATION_ERROR', detail: 'Invalid department selected.' });
+        return;
+      }
+
+      const displayName = d.name.includes(`(G${d.gradeLevel})`) ? d.name : `${d.name} (G${d.gradeLevel})`;
+      const ins = await db.query<{ id: string }>(
+        `INSERT INTO subjects (school_id, code, name, department_id, grade_level, pass_rate, avg_score, continuous_assessment_progress)
+         VALUES ($1, $2, $3, $4, $5, 85.00, 76.00, 90.00)
+         ON CONFLICT (school_id, code, grade_level)
+         DO UPDATE SET name = EXCLUDED.name, department_id = EXCLUDED.department_id
+         RETURNING id`,
+        [auth.schoolId, d.code, displayName, d.departmentId, d.gradeLevel]
+      );
+
+      await appendAuditLog(db, {
+        schoolId: auth.schoolId,
+        actorId: auth.userId,
+        actorUsername: auth.username,
+        actorRole: auth.roleCode,
+        action: 'SUBJECT_UPSERTED',
+        resourceType: 'subjects',
+        resourceId: ins.rows[0]!.id,
+        outcome: 'SUCCESS',
+        classification: 'INTERNAL',
+        ipAddress: meta.ipAddress,
+        userAgent: meta.userAgent,
+        metadata: d,
+      });
+
+      res.status(201).json({ ok: true, id: ins.rows[0]!.id, name: displayName, code: d.code, gradeLevel: d.gradeLevel });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/sections/assign', requirePermission('academics.curriculum.manage'), async (req, res, next) => {
+    try {
+      const schema = z.object({
+        sectionId: z.string().uuid(),
+        subjectId: z.string().uuid(),
+        teacherId: z.string().uuid(),
+        periodsPerWeek: z.number().int().min(1).max(12).default(4),
+        isHomeroom: z.boolean().default(false),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        const msg = parsed.error.issues.map((i) => `${i.path.join('.') || 'assignment'}: ${i.message}`).join('; ');
+        res.status(400).json({ error: msg, code: 'VALIDATION_ERROR', detail: msg });
+        return;
+      }
+
+      const db = await dbProvider();
+      const auth = req.auth!;
+      const d = parsed.data;
+      const meta = getClientMeta(req);
+
+      const [secCheck, subjCheck, tchCheck] = await Promise.all([
+        db.query<{ id: string }>(`SELECT id FROM sections WHERE id = $1 AND school_id = $2`, [d.sectionId, auth.schoolId]),
+        db.query<{ id: string }>(`SELECT id FROM subjects WHERE id = $1 AND school_id = $2`, [d.subjectId, auth.schoolId]),
+        db.query<{ id: string }>(`SELECT id FROM teachers_staff WHERE id = $1 AND school_id = $2 AND staff_category = 'TEACHER'`, [d.teacherId, auth.schoolId]),
+      ]);
+      if (!secCheck.rows[0] || !subjCheck.rows[0] || !tchCheck.rows[0]) {
+        res.status(400).json({ error: 'Selected class, subject, or teacher does not belong to this school.', code: 'VALIDATION_ERROR', detail: 'Selected class, subject, or teacher does not belong to this school.' });
+        return;
+      }
+
+      const ins = await db.query<{ id: string }>(
+        `INSERT INTO teacher_subject_assignments (school_id, academic_year, teacher_id, section_id, subject_id, is_homeroom, periods_per_week)
+         VALUES ($1, '2018 E.C.', $2, $3, $4, $5, $6)
+         ON CONFLICT (academic_year, section_id, subject_id, teacher_id)
+         DO UPDATE SET is_homeroom = EXCLUDED.is_homeroom, periods_per_week = EXCLUDED.periods_per_week
+         RETURNING id`,
+        [auth.schoolId, d.teacherId, d.sectionId, d.subjectId, d.isHomeroom, d.periodsPerWeek]
+      );
+
+      if (d.isHomeroom) {
+        await db.query(
+          `UPDATE sections SET homeroom_teacher_id = $1 WHERE id = $2 AND school_id = $3`,
+          [d.teacherId, d.sectionId, auth.schoolId]
+        );
+      }
+
+      await appendAuditLog(db, {
+        schoolId: auth.schoolId,
+        actorId: auth.userId,
+        actorUsername: auth.username,
+        actorRole: auth.roleCode,
+        action: 'CLASS_SUBJECT_ASSIGNED',
+        resourceType: 'teacher_subject_assignments',
+        resourceId: ins.rows[0]!.id,
+        outcome: 'SUCCESS',
+        classification: 'INTERNAL',
+        ipAddress: meta.ipAddress,
+        userAgent: meta.userAgent,
+        metadata: d,
+      });
+
+      res.status(201).json({ ok: true, id: ins.rows[0]!.id });
     } catch (err) {
       next(err);
     }
@@ -853,7 +1022,7 @@ export function createDirectorRouter(dbProvider: () => Promise<DbClient>) {
       const auth = req.auth!;
       const sid = auth.schoolId;
 
-      const [school, kpis, announcements, approvals, depts, alerts] = await Promise.all([
+      const [school, kpis, announcements, approvals, depts, alerts, gradesSummaryRes] = await Promise.all([
         db.query<{ name: string; current_academic_year: string; current_term: string }>(
           `SELECT name, current_academic_year, current_term FROM schools WHERE id = $1`,
           [sid]
@@ -862,6 +1031,7 @@ export function createDirectorRouter(dbProvider: () => Promise<DbClient>) {
           total_students: string; total_staff: string; attendance_today: string;
           pass_rate: string; pending_approvals: string; open_alerts: string;
           budget_util: string; active_ann: string;
+          classes_count: string; subjects_count: string; assignments_count: string;
         }>(
           `SELECT
             (SELECT COUNT(*)::text FROM students WHERE school_id = $1 AND enrollment_status = 'ENROLLED') AS total_students,
@@ -873,7 +1043,10 @@ export function createDirectorRouter(dbProvider: () => Promise<DbClient>) {
             (SELECT COUNT(*)::text FROM security_alerts WHERE school_id = $1 AND acknowledged_at IS NULL) AS open_alerts,
             COALESCE((SELECT ROUND(100.0 * SUM(budget_utilized_etb) / NULLIF(SUM(budget_allocated_etb), 0), 1)::text
               FROM departments WHERE school_id = $1), '0') AS budget_util,
-            (SELECT COUNT(*)::text FROM announcements WHERE school_id = $1 AND status = 'PUBLISHED') AS active_ann`,
+            (SELECT COUNT(*)::text FROM announcements WHERE school_id = $1 AND status = 'PUBLISHED') AS active_ann,
+            (SELECT COUNT(*)::text FROM sections WHERE school_id = $1) AS classes_count,
+            (SELECT COUNT(*)::text FROM subjects WHERE school_id = $1) AS subjects_count,
+            (SELECT COUNT(*)::text FROM teacher_subject_assignments WHERE school_id = $1) AS assignments_count`,
           [sid]
         ),
         db.query<{ id: string; title: string; priority: string; created_at: string }>(
@@ -892,6 +1065,10 @@ export function createDirectorRouter(dbProvider: () => Promise<DbClient>) {
           `SELECT id, alert_type, severity, created_at, title AS summary
            FROM security_alerts WHERE school_id = $1 AND acknowledged_at IS NULL
            ORDER BY created_at DESC LIMIT 5`,
+          [sid]
+        ),
+        db.query<{ level: number; name: string; stream: string; sections_count: number }>(
+          `SELECT level, name, stream, sections_count FROM grades WHERE school_id = $1 ORDER BY level ASC, stream ASC`,
           [sid]
         ),
       ]);
@@ -919,6 +1096,12 @@ export function createDirectorRouter(dbProvider: () => Promise<DbClient>) {
           budgetUtilizationPct: k?.budget_util ?? '0',
           activeAnnouncements: Number(k?.active_ann ?? 0),
         },
+        academicStructure: {
+          totalClasses: Number(k?.classes_count ?? 0),
+          totalSubjects: Number(k?.subjects_count ?? 0),
+          totalAssignments: Number(k?.assignments_count ?? 0),
+          grades: gradesSummaryRes.rows,
+        },
         attendanceDashboard,
         recentAnnouncements: announcements.rows,
         pendingApprovals: approvals.rows,
@@ -938,7 +1121,7 @@ export function createDirectorRouter(dbProvider: () => Promise<DbClient>) {
       const sid = auth.schoolId;
 
       const [school, studentCount, staffAtt, studentAtt, pendApprovals, examCount, disciplineCount,
-             staffAttRows, examRows, approvalRows, incidentRows, gradeRows] = await Promise.all([
+             staffAttRows, examRows, approvalRows, incidentRows, gradeRows, structRes] = await Promise.all([
         db.query<{ name: string; current_academic_year: string; current_term: string }>(
           `SELECT name, current_academic_year, current_term FROM schools WHERE id = $1`,
           [sid]
@@ -1000,14 +1183,22 @@ export function createDirectorRouter(dbProvider: () => Promise<DbClient>) {
            WHERE school_id = $1 ORDER BY created_at DESC LIMIT 5`,
           [sid]
         ),
-        db.query<{ level: number; name: string; avg_score: string; target_pass_rate: string; sections_count: number }>(
-          `SELECT level, name, avg_score::text, target_pass_rate::text, sections_count
-           FROM grades WHERE school_id = $1 ORDER BY level`,
+        db.query<{ level: number; stream: string; name: string; avg_score: string; target_pass_rate: string; sections_count: number }>(
+          `SELECT level, stream, name, avg_score::text, target_pass_rate::text, sections_count
+           FROM grades WHERE school_id = $1 ORDER BY level ASC, stream ASC`,
+          [sid]
+        ),
+        db.query<{ classes_count: string; subjects_count: string; assignments_count: string }>(
+          `SELECT
+             (SELECT COUNT(*)::text FROM sections WHERE school_id = $1) AS classes_count,
+             (SELECT COUNT(*)::text FROM subjects WHERE school_id = $1) AS subjects_count,
+             (SELECT COUNT(*)::text FROM teacher_subject_assignments WHERE school_id = $1) AS assignments_count`,
           [sid]
         ),
       ]);
 
       const { ethiopian } = formatAddisAbabaTimestamp(new Date());
+      const struct = structRes.rows[0];
 
       res.json({
         serverTime: { ethiopian },
@@ -1029,6 +1220,11 @@ export function createDirectorRouter(dbProvider: () => Promise<DbClient>) {
         pendingApprovals: approvalRows.rows,
         disciplineIncidents: incidentRows.rows,
         gradePerformance: gradeRows.rows,
+        academicStructure: {
+          totalClasses: Number(struct?.classes_count ?? 0),
+          totalSubjects: Number(struct?.subjects_count ?? 0),
+          totalAssignments: Number(struct?.assignments_count ?? 0),
+        },
       });
     } catch (err) {
       next(err);

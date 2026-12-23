@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
+import Link from 'next/link';
 import {
   Users, CalendarCheck, ClipboardCheck, TrendingUp,
   BookOpen, AlertCircle, CheckSquare, Building2,
@@ -39,8 +40,13 @@ interface ViceDirectorData {
     id: string; incident_code: string; category: string; severity: string; created_at: string;
   }>;
   gradePerformance: Array<{
-    level: number; name: string; avg_score: string; target_pass_rate: string; sections_count: number;
+    level: number; stream?: string; name: string; avg_score: string; target_pass_rate: string; sections_count: number;
   }>;
+  academicStructure?: {
+    totalClasses: number;
+    totalSubjects: number;
+    totalAssignments: number;
+  };
 }
 
 export default function ViceDirectorPortalPage() {
@@ -97,15 +103,22 @@ export default function ViceDirectorPortalPage() {
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
               {/* Grade Performance */}
               <div className="executive-card p-6 space-y-3">
-                <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
-                  <TrendingUp className="w-4 h-4 text-indigo-600" /> Grade Performance
-                </h2>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                    <TrendingUp className="w-4 h-4 text-indigo-600" />
+                    Grade Performance ({data.academicStructure?.totalClasses ?? 100} Classes &bull; {data.academicStructure?.totalSubjects ?? 64} Ethiopian MoE Subjects)
+                  </h2>
+                  <div className="flex gap-2 text-[11px]">
+                    <Link href="/academics" className="text-indigo-700 font-semibold hover:underline">Manage Subjects</Link>
+                    <Link href="/portal/grade-section" className="text-indigo-700 font-semibold hover:underline">All Classes</Link>
+                  </div>
+                </div>
                 <div className="space-y-2 text-xs">
                   {data.gradePerformance.map((g) => (
-                    <div key={g.level} className="flex items-center justify-between p-3 rounded-xl bg-slate-50">
+                    <div key={`${g.level}-${g.stream ?? g.name}`} className="flex items-center justify-between p-3 rounded-xl bg-slate-50">
                       <div>
                         <strong className="text-slate-900">{g.name}</strong>
-                        <div className="text-slate-500">{g.sections_count} sections</div>
+                        <div className="text-slate-500">{g.stream ? `${g.stream} • ` : ''}{g.sections_count} classes</div>
                       </div>
                       <div className="text-right">
                         <div
@@ -192,7 +205,7 @@ export default function ViceDirectorPortalPage() {
               showClassReportsAndActivities={false}
             />
 
-            <WorkflowInboxPanel defaultWorkflowType="VICE_DIRECTOR_REVIEW" workflowLabel="Vice Director Workflow" />
+            <WorkflowInboxPanel defaultWorkflowType="VICE_DIRECTOR_TO_TEACHER" workflowLabel="Academic Supervisory Workflow" />
           </>
         )}
       </div>
