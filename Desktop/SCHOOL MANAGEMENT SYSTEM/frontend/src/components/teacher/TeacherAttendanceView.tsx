@@ -999,10 +999,10 @@ export function TeacherAttendanceView(props: TeacherAttendanceViewProps) {
                     }`}
                   >
                     {attSubmissionStatus === 'SUBMITTED'
-                      ? '✓ Submitted to Head'
+                      ? '✓ Synced to School Head Dashboard'
                       : attSubmissionStatus === 'DRAFT'
-                        ? 'Draft Saved'
-                        : 'Not Marked Yet'}
+                        ? 'Draft Saved (Not Sent to Head)'
+                        : 'Pending Submission to Head'}
                   </span>
                   {roster.length > 0 && (
                     <button
@@ -1412,7 +1412,7 @@ export function TeacherAttendanceView(props: TeacherAttendanceViewProps) {
         </span>
         <span className="text-[11px] text-blue-200 flex items-center gap-2">
           <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-          RBAC + ABAC • Teacher Scope Isolation • Full Audit Trail ({teacherName})
+          RBAC + ABAC • Synced with School Head Attendance Dashboard • Full Audit Trail ({teacherName})
         </span>
       </div>
     </div>

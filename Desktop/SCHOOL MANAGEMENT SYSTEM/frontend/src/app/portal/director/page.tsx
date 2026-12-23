@@ -14,6 +14,10 @@ import { ApiError, apiFetch } from '@/lib/api';
 import { formatEtbCurrency } from '@/lib/ethiopianCalendar';
 import { useTranslation } from '@/lib/i18n';
 import { GradeReviewPanel } from '@/components/GradeReviewPanel';
+import {
+  SchoolHeadAttendanceDashboard,
+  type SchoolHeadAttendanceData,
+} from '@/components/SchoolHeadAttendanceDashboard';
 
 interface DirectorOverview {
   serverTime: { ethiopian: string; gregorian: string; timeAddis: string };
@@ -28,6 +32,7 @@ interface DirectorOverview {
     budgetUtilizationPct: string;
     activeAnnouncements: number;
   };
+  attendanceDashboard?: SchoolHeadAttendanceData;
   recentAnnouncements: Array<{ id: string; title: string; priority: string; created_at: string }>;
   pendingApprovals: Array<{ id: string; request_code: string; request_type: string; title: string; status: string }>;
   departmentSummary: Array<{ code: string; name: string; staff_count: number; performance_score: string }>;
@@ -35,7 +40,7 @@ interface DirectorOverview {
 }
 
 export default function DirectorPortalPage() {
-  const { language } = usePortal();
+  const { language, calendarMode } = usePortal();
   const { t } = useTranslation('navigation');
   const [data, setData] = useState<DirectorOverview | null>(null);
   const [loading, setLoading] = useState(true);
@@ -86,6 +91,13 @@ export default function DirectorPortalPage() {
               <KpiCard icon={<Wallet className="w-4 h-4" />} title="Budget Utilization" value={`${data.kpis.budgetUtilizationPct}%`} tone="emerald" />
               <KpiCard icon={<AlertCircle className="w-4 h-4" />} title="Active Announcements" value={String(data.kpis.activeAnnouncements)} tone="sky" />
             </div>
+
+            {/* Joined Live School Head Attendance Dashboard */}
+            <SchoolHeadAttendanceDashboard
+              initialData={data.attendanceDashboard ?? null}
+              calendarMode={calendarMode}
+              language={language}
+            />
 
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
               {/* Pending Approvals */}

@@ -13,6 +13,7 @@ import { usePortal } from '@/components/PortalContext';
 import { ApiError, apiFetch } from '@/lib/api';
 import { formatSchoolDate } from '@/lib/ethiopianCalendar';
 import { useTranslation } from '@/lib/i18n';
+import { SchoolHeadAttendanceDashboard } from '@/components/SchoolHeadAttendanceDashboard';
 
 interface ViceDirectorData {
   school: { name: string; currentAcademicYear: string; currentTerm: string };
@@ -183,6 +184,13 @@ export default function ViceDirectorPortalPage() {
                 )}
               </div>
             </div>
+
+            {/* Joined School Head Attendance Dashboard */}
+            <SchoolHeadAttendanceDashboard
+              calendarMode={calendarMode}
+              language={language}
+              showClassReportsAndActivities={false}
+            />
 
             <WorkflowInboxPanel defaultWorkflowType="VICE_DIRECTOR_REVIEW" workflowLabel="Vice Director Workflow" />
           </>

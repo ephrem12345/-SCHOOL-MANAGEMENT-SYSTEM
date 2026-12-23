@@ -384,15 +384,15 @@ export default function TeacherPortalPage() {
         triggeredAlerts?: Array<{ fullName: string; absencePct: number }>;
       }>('/academics/attendance', { method: 'POST', body: JSON.stringify(payload) });
       if (mode === 'DRAFT') {
-        setNotice(`Attendance draft saved (${res.recorded} students · ${attSession === 'AFTERNOON' ? 'Afternoon' : 'Morning'}).`);
+        setNotice(`Attendance draft saved (${res.recorded} students · ${attSession === 'AFTERNOON' ? 'Afternoon' : 'Morning'}). Submit to Head when ready.`);
       } else if (res.triggeredAlerts && res.triggeredAlerts.length > 0) {
         setNotice(
-          `Attendance submitted to School Head (${res.recorded} records). 50% absence alert sent & logged for ${res.triggeredAlerts.map((a) => a.fullName).join(', ')}.`
+          `Attendance submitted to School Head (${res.recorded} records) & synced to Head Attendance Dashboard. 50% absence alert sent for ${res.triggeredAlerts.map((a) => a.fullName).join(', ')}.`
         );
       } else {
-        setNotice(`Attendance submitted to School Head (${res.recorded} records).`);
+        setNotice(`Attendance submitted to School Head (${res.recorded} records) — synced live to School Head Attendance Dashboard & Notification Centre.`);
       }
-      await Promise.all([loadRoster(), loadStats(), loadReports()]);
+      await Promise.all([loadRoster(), loadStats(), loadReports(), loadPortal()]);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : t('common:loadFailed'));
     } finally {
@@ -772,19 +772,91 @@ export default function TeacherPortalPage() {
             </div>
           </div>
 
+          {/* Today's Class Attendance -> School Head Sync */}
+          {activeTab === 'dashboard' && uniqueSections.length > 0 && (
+            <div className="rounded-2xl bg-white border border-slate-100 shadow-sm p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+                <h2 className="font-bold text-slate-900 flex items-center gap-2">
+                  <CalendarCheck className="w-4 h-4 text-emerald-600" />
+                  Daily Attendance &amp; School Head Sync ({formatSchoolDate(attDate, calendarMode, language)})
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => navigate('attendance')}
+                  className="text-xs font-bold text-indigo-700 hover:underline"
+                >
+                  Open Attendance Register &rarr;
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                {uniqueSections.map((sec) => {
+                  const isCurrent = sec.section_id === attSectionId;
+                  const statusLabel = isCurrent
+                    ? attSubmissionStatus === 'SUBMITTED'
+                      ? 'Submitted to Head'
+                      : attSubmissionStatus === 'DRAFT'
+                        ? 'Draft Saved'
+                        : 'Pending Submission'
+                    : 'Take Attendance';
+                  const badgeCls =
+                    isCurrent && attSubmissionStatus === 'SUBMITTED'
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : isCurrent && attSubmissionStatus === 'DRAFT'
+                        ? 'bg-amber-100 text-amber-800'
+                        : 'bg-slate-100 text-slate-700';
+                  return (
+                    <div key={sec.section_id} className="p-3.5 rounded-xl bg-slate-50 border border-slate-200/80 flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="font-semibold text-sm text-slate-900 truncate">
+                          {sec.grade_name} &ndash; {sec.section_name}
+                        </div>
+                        <div className="text-[11px] text-slate-500 mt-0.5">
+                          {sec.enrolled_count} students &bull;{' '}
+                          <span className={`px-1.5 py-0.5 rounded font-semibold ${badgeCls}`}>{statusLabel}</span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAttSectionId(sec.section_id);
+                          navigate('attendance');
+                        }}
+                        className="shrink-0 px-3 py-1.5 rounded-lg bg-[#1d5bd6] hover:bg-[#174ab3] text-white text-xs font-bold transition"
+                      >
+                        {isCurrent && attSubmissionStatus === 'SUBMITTED' ? 'View' : 'Mark'}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* Subjects list */}
           {activeTab === 'teaching' || activeTab === 'my-classes' ? (
             <div className="rounded-2xl bg-white border border-slate-100 shadow-sm p-5">
               <h2 className="font-bold text-slate-900 mb-4 flex items-center gap-2"><BookOpen className="w-4 h-4 text-indigo-600" /> My Assigned Subjects & Classes</h2>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {data.assignedClasses.map((c) => (
-                  <div key={c.id} className="p-4 rounded-xl bg-slate-50 border border-slate-100">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold text-slate-900 text-sm">{c.subject_name}</span>
-                      <span className="text-xs text-indigo-600 font-bold bg-indigo-50 px-2 py-0.5 rounded-full">{c.subject_code}</span>
+                  <div key={c.id} className="p-4 rounded-xl bg-slate-50 border border-slate-100 flex items-start justify-between gap-3">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="font-semibold text-slate-900 text-sm">{c.subject_name}</span>
+                        <span className="text-xs text-indigo-600 font-bold bg-indigo-50 px-2 py-0.5 rounded-full">{c.subject_code}</span>
+                      </div>
+                      <div className="text-xs text-slate-500 mt-1">{c.grade_name} · {c.section_name} · {c.enrolled_count} students</div>
+                      {c.is_homeroom && <span className="mt-1 inline-block text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full">Homeroom</span>}
                     </div>
-                    <div className="text-xs text-slate-500 mt-1">{c.grade_name} · {c.section_name} · {c.enrolled_count} students</div>
-                    {c.is_homeroom && <span className="mt-1 inline-block text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full">Homeroom</span>}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAttSectionId(c.section_id);
+                        navigate('attendance');
+                      }}
+                      className="shrink-0 px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-semibold"
+                    >
+                      Attendance
+                    </button>
                   </div>
                 ))}
               </div>

@@ -9,6 +9,10 @@ import { usePortal } from '@/components/PortalContext';
 import { ApiError, apiFetch } from '@/lib/api';
 import { formatEtbCurrency, formatSchoolDate } from '@/lib/ethiopianCalendar';
 import { useTranslation } from '@/lib/i18n';
+import {
+  SchoolHeadAttendanceDashboard,
+  type SchoolHeadAttendanceData,
+} from '@/components/SchoolHeadAttendanceDashboard';
 
 const SLUG_TO_DOMAIN: Record<string, { navKey?: string; title: string; subtitle: string; domain?: string; dedicatedPortal?: string }> = {
   'school-profile': { navKey: 'nav.schoolProfile', title: 'School Profile', subtitle: 'Official institutional identity, academic calendar, and leadership contact details.' },
@@ -252,6 +256,13 @@ export default function DynamicModulePage() {
             )}
 
             {/* Attendance Overview */}
+            {slug === 'attendance' && (
+              <SchoolHeadAttendanceDashboard
+                initialData={(payload.headDashboard as SchoolHeadAttendanceData | undefined) ?? null}
+                calendarMode={calendarMode}
+                language={language}
+              />
+            )}
             {slug === 'attendance' && Array.isArray(payload.attendanceStats) && (
               <div className="executive-card p-6 overflow-x-auto">
                 <table className="w-full text-left text-xs">
