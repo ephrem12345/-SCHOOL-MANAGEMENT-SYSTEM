@@ -96,6 +96,8 @@ const ROLE_PERMISSION_GRANTS: Record<string, string[]> = {
     'portal.director.view',
     'portal.governance.view',
     'portal.academic_affairs.view',
+    'academics.curriculum.manage',
+    'grades_sections.view',
     'portal.department.view',
     'portal.grade_section.view',
     'portal.exam.view',
@@ -111,6 +113,7 @@ const ROLE_PERMISSION_GRANTS: Record<string, string[]> = {
     'portal.facilities.view',
     'portal.qa.view',
     'workflows.use',
+    'messaging.use',
     'files.upload',
   ],
   VICE_DIRECTOR: [
@@ -126,6 +129,7 @@ const ROLE_PERMISSION_GRANTS: Record<string, string[]> = {
     'portal.discipline.view',
     'portal.qa.view',
     'workflows.use',
+    'messaging.use',
     'files.upload',
   ],
   GOVERNANCE: [
@@ -154,8 +158,8 @@ const ROLE_PERMISSION_GRANTS: Record<string, string[]> = {
     'messaging.use',
     'files.upload',
   ],
-  REGISTRAR: ['portal.registrar.view', 'workflows.use', 'files.upload'],
-  TEACHER: ['portal.teacher.view', 'workflows.use', 'files.upload'],
+  REGISTRAR: ['portal.registrar.view', 'workflows.use', 'messaging.use', 'files.upload'],
+  TEACHER: ['portal.teacher.view', 'workflows.use', 'messaging.use', 'files.upload'],
   DEPARTMENT_HEAD: [
     'portal.department.view',
     'academics.curriculum.manage',
@@ -195,6 +199,7 @@ const ROLE_PERMISSION_GRANTS: Record<string, string[]> = {
     'portal.exam.view',
     'exams.rooms.manage',
     'workflows.use',
+    'messaging.use',
     'files.upload',
   ],
   ATTENDANCE_OFFICER: [
@@ -208,7 +213,7 @@ const ROLE_PERMISSION_GRANTS: Record<string, string[]> = {
     'workflows.use',
     'messaging.use',
   ],
-  LIBRARIAN: ['portal.library.view', 'portal.librarian.view', 'library.manage', 'library.borrow_view', 'student_records.view_authorized', 'school_profile.view', 'workflows.use'],
+  LIBRARIAN: ['portal.library.view', 'portal.librarian.view', 'library.manage', 'library.borrow_view', 'student_records.view_authorized', 'school_profile.view', 'workflows.use', 'messaging.use'],
   LAB_TECHNICIAN: [
     'portal.laboratory.view',
     'laboratory.manage',
@@ -216,8 +221,9 @@ const ROLE_PERMISSION_GRANTS: Record<string, string[]> = {
     'grades_sections.view',
     'school_profile.view',
     'workflows.use',
+    'messaging.use',
   ],
-  FINANCE_OFFICER: ['portal.finance.view', 'workflows.use', 'files.upload'],
+  FINANCE_OFFICER: ['portal.finance.view', 'workflows.use', 'messaging.use', 'files.upload'],
   CASHIER: [
     'portal.cashier.view',
     'cashier.shift.manage',
@@ -226,6 +232,7 @@ const ROLE_PERMISSION_GRANTS: Record<string, string[]> = {
     'student_records.view_authorized',
     'school_profile.view',
     'workflows.use',
+    'messaging.use',
   ],
   HR_MANAGER: [
     'portal.hr.view',
@@ -241,6 +248,7 @@ const ROLE_PERMISSION_GRANTS: Record<string, string[]> = {
     'inventory.view',
     'school_profile.view',
     'workflows.use',
+    'messaging.use',
   ],
   NURSE: [
     'portal.health.view',
@@ -250,6 +258,7 @@ const ROLE_PERMISSION_GRANTS: Record<string, string[]> = {
     'student_records.view_authorized',
     'school_profile.view',
     'workflows.use',
+    'messaging.use',
   ],
   COUNSELOR: [
     'portal.counseling.view',
@@ -260,6 +269,7 @@ const ROLE_PERMISSION_GRANTS: Record<string, string[]> = {
     'student_records.view_authorized',
     'school_profile.view',
     'workflows.use',
+    'messaging.use',
   ],
   DISCIPLINE_OFFICER: [
     'portal.discipline.view',
@@ -276,6 +286,7 @@ const ROLE_PERMISSION_GRANTS: Record<string, string[]> = {
     'ict.view',
     'school_profile.view',
     'workflows.use',
+    'messaging.use',
   ],
   SPORTS_COORDINATOR: [
     'portal.clubs.view',
@@ -283,6 +294,7 @@ const ROLE_PERMISSION_GRANTS: Record<string, string[]> = {
     'student_records.view_authorized',
     'school_profile.view',
     'workflows.use',
+    'messaging.use',
   ],
   TRANSPORT_COORDINATOR: [
     'portal.transport.view',
@@ -291,6 +303,7 @@ const ROLE_PERMISSION_GRANTS: Record<string, string[]> = {
     'student_records.view_authorized',
     'school_profile.view',
     'workflows.use',
+    'messaging.use',
   ],
   FACILITY_SECURITY_OFFICER: [
     'portal.facilities.view',
@@ -298,6 +311,7 @@ const ROLE_PERMISSION_GRANTS: Record<string, string[]> = {
     'facilities.view',
     'school_profile.view',
     'workflows.use',
+    'messaging.use',
   ],
   QA_OFFICER: [
     'portal.qa.view',
@@ -308,6 +322,7 @@ const ROLE_PERMISSION_GRANTS: Record<string, string[]> = {
     'academic_reports.view',
     'school_profile.view',
     'workflows.use',
+    'messaging.use',
   ],
   SYSTEM_ADMIN: [
     'portal.system_admin.view',
@@ -315,6 +330,7 @@ const ROLE_PERMISSION_GRANTS: Record<string, string[]> = {
     'school_profile.view',
     'school_profile.update',
     'workflows.use',
+    'messaging.use',
   ],
   SECURITY_OFFICER: [
     'portal.security_officer.view',
@@ -323,6 +339,7 @@ const ROLE_PERMISSION_GRANTS: Record<string, string[]> = {
     'facilities.view',
     'school_profile.view',
     'workflows.use',
+    'messaging.use',
   ],
   AUDITOR: [
     'portal.auditor.view',

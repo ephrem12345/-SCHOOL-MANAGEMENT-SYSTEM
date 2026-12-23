@@ -7,6 +7,12 @@ import { gregorianToEthiopian } from '../utils/ethiopianCalendar.js';
 import { ensureSocSeedData } from './socSeed.js';
 import { ensureSchoolModulesSeedData } from './schoolModulesSeed.js';
 import { ensureEnterpriseSeedData } from './enterpriseSeed.js';
+import {
+  CORE_PRIMARY_SECTION_NAMES,
+  ETHIOPIAN_CURRICULUM_SUBJECTS,
+  ETHIOPIAN_GRADE_SPECS,
+  ensureEthiopianCurriculumAnd100Classes,
+} from '../utils/ethiopianCurriculum.js';
 
 export interface SeedCredentialsInfo {
   directorUsername: string;
@@ -31,6 +37,7 @@ export async function seedDatabase(db: DbClient): Promise<SeedCredentialsInfo> {
     await ensureSocSeedData(db, existing.rows[0].id);
     await ensureSchoolModulesSeedData(db, existing.rows[0].id);
     await ensureEnterpriseSeedData(db, existing.rows[0].id);
+    await ensureEthiopianCurriculumAnd100Classes(db, existing.rows[0].id);
     return {
       directorUsername: 'director.aykel',
       directorTotpSecret: DEFAULT_DIRECTOR_TOTP_SECRET,
@@ -412,24 +419,15 @@ export async function seedDatabase(db: DbClient): Promise<SeedCredentialsInfo> {
     );
   }
 
-  // 6. Grades & Sections
-  const gradeDefs = [
-    { level: 9, name: 'Grade 9', stream: 'General', sections: 4, target: 88, avg: 76.4 },
-    { level: 10, name: 'Grade 10', stream: 'General', sections: 4, target: 89, avg: 78.2 },
-    { level: 11, name: 'Grade 11 Natural', stream: 'Natural Science', sections: 2, target: 90, avg: 80.5 },
-    { level: 11, name: 'Grade 11 Social', stream: 'Social Science', sections: 2, target: 87, avg: 75.8 },
-    { level: 12, name: 'Grade 12 Natural', stream: 'Natural Science', sections: 2, target: 92, avg: 82.9 },
-    { level: 12, name: 'Grade 12 Social', stream: 'Social Science', sections: 2, target: 88, avg: 77.1 },
-  ];
-
+  // 6. Grades (6 Ethiopian Secondary grade/stream groups across 100 classes)
   const gradeIds = new Map<string, string>();
-  for (const g of gradeDefs) {
+  for (const g of ETHIOPIAN_GRADE_SPECS) {
     const res = await db.query<{ id: string }>(
       `INSERT INTO grades (school_id, level, name, stream, sections_count, target_pass_rate, avg_score)
        VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
-      [schoolId, g.level, g.name, g.stream, g.sections, g.target, g.avg]
+      [schoolId, g.level, g.name, g.stream, g.sections.length, g.targetPassRate, g.avgScore]
     );
-    gradeIds.set(`${g.level}-${g.stream}`, res.rows[0]!.id);
+    gradeIds.set(g.key, res.rows[0]!.id);
   }
 
   // 7. Teachers & Administrative Staff (36 records)
@@ -474,47 +472,38 @@ export async function seedDatabase(db: DbClient): Promise<SeedCredentialsInfo> {
     teacherStaffIds.push(res.rows[0]!.id);
   }
 
-  // 8. Sections (16 active sections)
-  const sectionSpecs = [
-    { key: '9-General', names: ['9A', '9B', '9C', '9D'] },
-    { key: '10-General', names: ['10A', '10B', '10C', '10D'] },
-    { key: '11-Natural Science', names: ['11N-A', '11N-B'] },
-    { key: '11-Social Science', names: ['11S-A', '11S-B'] },
-    { key: '12-Natural Science', names: ['12N-A', '12N-B'] },
-    { key: '12-Social Science', names: ['12S-A', '12S-B'] },
-  ];
-
+  // 8. Sections (100 active classes across Grades 9-12)
+  const coreSet = new Set(CORE_PRIMARY_SECTION_NAMES);
   const sectionList: Array<{ id: string; gradeId: string; name: string }> = [];
-  let secIdx = 0;
-  for (const spec of sectionSpecs) {
+  let coreIdx = 0;
+  let extraIdx = 0;
+  const nonPrimaryTeachers = teacherStaffIds.slice(1, 26);
+
+  for (const spec of ETHIOPIAN_GRADE_SPECS) {
     const gradeId = gradeIds.get(spec.key)!;
-    for (const sName of spec.names) {
+    for (const sName of spec.sections) {
+      const homeroomId = coreSet.has(sName)
+        ? teacherStaffIds[coreIdx++ % 26]!
+        : nonPrimaryTeachers[extraIdx++ % nonPrimaryTeachers.length]!;
       const res = await db.query<{ id: string }>(
         `INSERT INTO sections (school_id, grade_id, name, homeroom_teacher_id, capacity)
          VALUES ($1, $2, $3, $4, 52) RETURNING id`,
-        [schoolId, gradeId, sName, teacherStaffIds[secIdx % 26]!]
+        [schoolId, gradeId, sName, homeroomId]
       );
       sectionList.push({ id: res.rows[0]!.id, gradeId, name: sName });
-      secIdx++;
     }
   }
 
-  // 9. Subjects across Grades 9-12
-  const subjectDefs = [
-    { code: 'ENG', name: 'English', dept: 'ACADEMIC_AFFAIRS', levels: [9, 10, 11, 12], pass: 88.4, avg: 77.2, ca: 92 },
-    { code: 'AMH', name: 'Amharic', dept: 'ACADEMIC_AFFAIRS', levels: [9, 10, 11, 12], pass: 94.1, avg: 83.6, ca: 95 },
-    { code: 'MATH', name: 'Mathematics', dept: 'ACADEMIC_AFFAIRS', levels: [9, 10, 11, 12], pass: 79.8, avg: 71.4, ca: 89 },
-    { code: 'PHYS', name: 'Physics', dept: 'LABORATORY', levels: [9, 10, 11, 12], pass: 81.2, avg: 73.1, ca: 86 },
-    { code: 'CHEM', name: 'Chemistry', dept: 'LABORATORY', levels: [9, 10, 11, 12], pass: 84.5, avg: 75.8, ca: 90 },
-    { code: 'BIO', name: 'Biology', dept: 'LABORATORY', levels: [9, 10, 11, 12], pass: 89.3, avg: 79.4, ca: 93 },
-    { code: 'ICT', name: 'Information Technology', dept: 'ICT', levels: [9, 10, 11, 12], pass: 93.7, avg: 84.1, ca: 96 },
-    { code: 'CIV', name: 'Citizenship & Ethics', dept: 'ACADEMIC_AFFAIRS', levels: [9, 10, 11, 12], pass: 95.0, avg: 85.2, ca: 94 },
-    { code: 'HIST', name: 'History', dept: 'ACADEMIC_AFFAIRS', levels: [9, 10, 11, 12], pass: 87.2, avg: 76.9, ca: 91 },
-    { code: 'ECON', name: 'Economics', dept: 'ACADEMIC_AFFAIRS', levels: [11, 12], pass: 86.0, avg: 76.4, ca: 88 },
+  // Order core 16 sections first so every class in the 100 classes gets active students and core classes get >= 2
+  const sectionByNameMap = new Map(sectionList.map((s) => [s.name, s]));
+  const orderedSectionsForStudents = [
+    ...CORE_PRIMARY_SECTION_NAMES.map((n) => sectionByNameMap.get(n)!).filter(Boolean),
+    ...sectionList.filter((s) => !coreSet.has(s.name)),
   ];
 
+  // 9. Subjects across Grades 9-12 per Ethiopian MoE Secondary Curriculum
   const subjectIdsByCode = new Map<string, string>();
-  for (const s of subjectDefs) {
+  for (const s of ETHIOPIAN_CURRICULUM_SUBJECTS) {
     for (const lvl of s.levels) {
       const res = await db.query<{ id: string }>(
         `INSERT INTO subjects (school_id, code, name, department_id, grade_level, pass_rate, avg_score, continuous_assessment_progress)
@@ -525,18 +514,21 @@ export async function seedDatabase(db: DbClient): Promise<SeedCredentialsInfo> {
           `${s.name} (G${lvl})`,
           deptIds.get(s.dept)!,
           lvl,
-          Number((s.pass - (lvl - 9) * 0.6).toFixed(2)),
-          Number((s.avg + (lvl - 9) * 0.5).toFixed(2)),
-          s.ca,
+          Number((s.passRate - (lvl - 9) * 0.6).toFixed(2)),
+          Number((s.avgScore + (lvl - 9) * 0.5).toFixed(2)),
+          s.caProgress,
         ]
       );
       subjectIdsByCode.set(`${s.code}-${lvl}`, res.rows[0]!.id);
     }
   }
 
-  // 10. Students (160 realistic students distributed across sections & statuses)
+  // 10. Students (160 realistic students distributed across all 100 classes)
   for (let i = 0; i < 160; i++) {
-    const sec = sectionList[i % sectionList.length]!;
+    const sec =
+      i < 152
+        ? orderedSectionsForStudents[i % orderedSectionsForStudents.length]!
+        : orderedSectionsForStudents[i % 16]!;
     const gender = i % 2 === 0 ? 'F' : 'M';
     const fname = gender === 'M' ? firstNamesM[(i * 7) % firstNamesM.length]! : firstNamesF[(i * 5) % firstNamesF.length]!;
     const lname = lastNames[(i * 11) % lastNames.length]!;
@@ -896,6 +888,7 @@ export async function seedDatabase(db: DbClient): Promise<SeedCredentialsInfo> {
   await ensureSocSeedData(db, schoolId);
   await ensureSchoolModulesSeedData(db, schoolId);
   await ensureEnterpriseSeedData(db, schoolId);
+  await ensureEthiopianCurriculumAnd100Classes(db, schoolId);
 
   return {
     directorUsername: 'director.aykel',
