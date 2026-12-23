@@ -3,14 +3,18 @@ import { z } from 'zod';
 import { type DbClient } from '../db/connection.js';
 import { createAuthMiddleware, getClientMeta } from '../middleware/authMiddleware.js';
 import { appendAuditLog } from '../services/auditService.js';
+import { recordSecurityEvent } from '../services/socDetectionEngine.js';
 import {
   canAccessStudentRecord,
   resolveParentChildren,
   resolveStudentProfile,
   resolveTeacherProfile,
 } from '../security/portalAccess.js';
+import type { UserAuthContext } from '../security/rbacAbac.js';
+import type { Request } from 'express';
 import { gregorianToEthiopian } from '../utils/ethiopianCalendar.js';
 import { computeEarlyWarningSignals } from '../utils/schoolDomain.js';
+import { getSubjectCurriculumMetadata } from '../utils/ethiopianCurriculum.js';
 
 const addBookSchema = z.object({
   isbn: z.string().trim().min(5).max(40),
@@ -39,6 +43,234 @@ const sendMessageSchema = z.object({
   body: z.string().trim().min(2).max(2000),
 });
 
+interface DirectMessageRow {
+  id: string;
+  school_id: string;
+  sender_user_id: string;
+  recipient_user_id: string;
+  related_student_id: string | null;
+  subject: string;
+  body: string;
+  parent_message_id: string | null;
+}
+
+const STUDENT_FACING_ROLES = new Set([
+  'DIRECTOR',
+  'VICE_DIRECTOR',
+  'ACADEMIC_AFFAIRS',
+  'DEPARTMENT_HEAD',
+  'GRADE_HEAD',
+  'EXAM_COORDINATOR',
+  'ATTENDANCE_OFFICER',
+  'REGISTRAR',
+  'COUNSELOR',
+  'NURSE',
+  'DISCIPLINE_OFFICER',
+  'LIBRARIAN',
+  'SPORTS_COORDINATOR',
+  'TRANSPORT_COORDINATOR',
+]);
+
+async function resolveThreadRoot(
+  db: DbClient,
+  schoolId: string,
+  startMessageId: string
+): Promise<{ requested: DirectMessageRow; root: DirectMessageRow } | null> {
+  const startRes = await db.query<DirectMessageRow>(
+    `SELECT id, school_id, sender_user_id, recipient_user_id, related_student_id, subject, body, parent_message_id
+     FROM direct_messages
+     WHERE id = $1 AND school_id = $2`,
+    [startMessageId, schoolId]
+  );
+  const requested = startRes.rows[0];
+  if (!requested) return null;
+
+  let root = requested;
+  const visited = new Set<string>([root.id]);
+  let hops = 0;
+  while (root.parent_message_id && hops < 50) {
+    if (visited.has(root.parent_message_id)) break;
+    visited.add(root.parent_message_id);
+    const parentRes = await db.query<DirectMessageRow>(
+      `SELECT id, school_id, sender_user_id, recipient_user_id, related_student_id, subject, body, parent_message_id
+       FROM direct_messages
+       WHERE id = $1 AND school_id = $2`,
+      [root.parent_message_id, schoolId]
+    );
+    if (!parentRes.rows[0]) break;
+    root = parentRes.rows[0];
+    hops += 1;
+  }
+  return { requested, root };
+}
+
+async function validateMessageBoundary(
+  db: DbClient,
+  auth: UserAuthContext,
+  recipientUserId: string,
+  recipientRole: string,
+  relatedStudentId: string | null,
+  req: Request,
+  isReply: boolean
+): Promise<{ ok: true } | { ok: false; status: number; code: string; error: string }> {
+  if (relatedStudentId) {
+    const allowedStudent = await canAccessStudentRecord(
+      db,
+      auth,
+      relatedStudentId,
+      req,
+      isReply ? 'message reply student record' : 'student-linked message'
+    );
+    if (!allowedStudent) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'STUDENT_SCOPE_FORBIDDEN',
+        error: 'Not authorized to access messages regarding an unlinked or unassigned student.',
+      };
+    }
+  }
+
+  if (auth.roleCode === 'PARENT') {
+    if (['PARENT', 'STUDENT'].includes(recipientRole)) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'PARENT_RECIPIENT_FORBIDDEN',
+        error: 'Parents may only message teachers or school administration.',
+      };
+    }
+    if (!isReply && recipientRole === 'TEACHER' && !relatedStudentId) {
+      const linkCheck = await db.query<{ ok: number }>(
+        `SELECT 1 AS ok
+         FROM guardian_student_links gl
+         JOIN students st ON st.id = gl.student_id
+         JOIN sections sec ON sec.id = st.section_id
+         JOIN teachers_staff ts ON ts.school_id = sec.school_id AND ts.user_id = $3
+         WHERE gl.school_id = $1
+           AND gl.guardian_user_id = $2
+           AND (
+             sec.homeroom_teacher_id = ts.id
+             OR EXISTS (
+               SELECT 1 FROM teacher_subject_assignments tsa
+               WHERE tsa.section_id = sec.id AND tsa.teacher_id = ts.id
+             )
+           )
+         LIMIT 1`,
+        [auth.schoolId, auth.userId, recipientUserId]
+      );
+      if (!linkCheck.rows[0]) {
+        return {
+          ok: false,
+          status: 403,
+          code: 'CLASS_SCOPE_FORBIDDEN',
+          error: 'Parents may only message teachers assigned to their linked children.',
+        };
+      }
+    }
+  }
+
+  if (auth.roleCode === 'STUDENT') {
+    if (['STUDENT', 'PARENT'].includes(recipientRole)) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'STUDENT_RECIPIENT_FORBIDDEN',
+        error: 'Students may only message assigned teachers or authorized school support staff.',
+      };
+    }
+    if (!isReply) {
+      if (recipientRole === 'TEACHER') {
+        const stu = await resolveStudentProfile(db, auth.schoolId, auth.userId);
+        if (!stu) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'STUDENT_SCOPE_FORBIDDEN',
+            error: 'Student profile is not linked to an active class section.',
+          };
+        }
+        const assignedTeacher = await db.query<{ ok: number }>(
+          `SELECT 1 AS ok
+           FROM sections sec
+           JOIN teachers_staff ts ON ts.school_id = sec.school_id AND ts.user_id = $3
+           WHERE sec.school_id = $1
+             AND sec.id = $2
+             AND (
+               sec.homeroom_teacher_id = ts.id
+               OR EXISTS (
+                 SELECT 1 FROM teacher_subject_assignments tsa
+                 WHERE tsa.section_id = sec.id AND tsa.teacher_id = ts.id
+               )
+             )
+           LIMIT 1`,
+          [auth.schoolId, stu.section_id, recipientUserId]
+        );
+        if (!assignedTeacher.rows[0]) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'CLASS_SCOPE_FORBIDDEN',
+            error: 'Students may only message teachers assigned to their own section.',
+          };
+        }
+      } else if (!STUDENT_FACING_ROLES.has(recipientRole)) {
+        return {
+          ok: false,
+          status: 403,
+          code: 'STUDENT_RECIPIENT_FORBIDDEN',
+          error: 'Students may only message assigned teachers or authorized school support staff.',
+        };
+      }
+    }
+  }
+
+  if (auth.roleCode === 'TEACHER' && !isReply && !relatedStudentId) {
+    if (recipientRole === 'STUDENT') {
+      const tch = await resolveTeacherProfile(db, auth.schoolId, auth.userId);
+      const stuOk = await db.query<{ ok: number }>(
+        `SELECT 1 AS ok
+         FROM students st
+         JOIN sections sec ON sec.id = st.section_id
+         LEFT JOIN teacher_subject_assignments tsa ON tsa.section_id = sec.id AND tsa.teacher_id = $3
+         WHERE st.school_id = $1 AND st.user_id = $2 AND (tsa.id IS NOT NULL OR sec.homeroom_teacher_id = $3)
+         LIMIT 1`,
+        [auth.schoolId, recipientUserId, tch?.id ?? '00000000-0000-0000-0000-000000000000']
+      );
+      if (!stuOk.rows[0]) {
+        return {
+          ok: false,
+          status: 403,
+          code: 'CLASS_SCOPE_FORBIDDEN',
+          error: 'Teachers may only message students enrolled in their assigned classes.',
+        };
+      }
+    } else if (recipientRole === 'PARENT') {
+      const tch = await resolveTeacherProfile(db, auth.schoolId, auth.userId);
+      const parOk = await db.query<{ ok: number }>(
+        `SELECT 1 AS ok
+         FROM guardian_student_links gl
+         JOIN students st ON st.id = gl.student_id
+         JOIN sections sec ON sec.id = st.section_id
+         LEFT JOIN teacher_subject_assignments tsa ON tsa.section_id = sec.id AND tsa.teacher_id = $3
+         WHERE gl.school_id = $1 AND gl.guardian_user_id = $2 AND (tsa.id IS NOT NULL OR sec.homeroom_teacher_id = $3)
+         LIMIT 1`,
+        [auth.schoolId, recipientUserId, tch?.id ?? '00000000-0000-0000-0000-000000000000']
+      );
+      if (!parOk.rows[0]) {
+        return {
+          ok: false,
+          status: 403,
+          code: 'CLASS_SCOPE_FORBIDDEN',
+          error: 'Teachers may only message parents of students in their assigned classes.',
+        };
+      }
+    }
+  }
+
+  return { ok: true };
+}
+
 export function createPortalsRouter(dbProvider: () => Promise<DbClient>) {
   const router = Router();
   const { requireSession, requirePermission } = createAuthMiddleware(dbProvider);
@@ -65,9 +297,9 @@ export function createPortalsRouter(dbProvider: () => Promise<DbClient>) {
         return;
       }
 
-      const [assignedRes, timetableRes, assessRes, hwRes, atRiskRes, msgCountRes, annRes] = await Promise.all([
+      const [assignedRes, timetableRes, assessRes, hwRes, atRiskRes, msgCountRes, annRes, structRes] = await Promise.all([
         db.query(
-          `SELECT tsa.id, tsa.section_id, sec.name AS section_name, g.name AS grade_name,
+          `SELECT tsa.id, tsa.section_id, sec.name AS section_name, g.name AS grade_name, g.level AS grade_level, g.stream AS grade_stream,
                   tsa.subject_id, sub.name AS subject_name, sub.code AS subject_code,
                   tsa.is_homeroom, tsa.periods_per_week, sec.enrolled_count
            FROM teacher_subject_assignments tsa
@@ -127,11 +359,29 @@ export function createPortalsRouter(dbProvider: () => Promise<DbClient>) {
            ORDER BY published_at DESC NULLS LAST LIMIT 8`,
           [auth.schoolId]
         ),
+        db.query<{ classes_count: string; subjects_count: string; assignments_count: string }>(
+          `SELECT
+             (SELECT COUNT(*)::text FROM sections WHERE school_id = $1) AS classes_count,
+             (SELECT COUNT(*)::text FROM subjects WHERE school_id = $1) AS subjects_count,
+             (SELECT COUNT(*)::text FROM teacher_subject_assignments WHERE school_id = $1) AS assignments_count`,
+          [auth.schoolId]
+        ),
       ]);
+
+      const assignedClasses = assignedRes.rows.map((c) => ({
+        ...c,
+        subject_stream_label: getSubjectCurriculumMetadata(String(c.subject_code ?? '')).streamLabel,
+      }));
+      const struct = structRes.rows[0];
 
       res.json({
         teacherProfile: teacher,
-        assignedClasses: assignedRes.rows,
+        assignedClasses,
+        schoolAcademicSummary: {
+          totalClasses: Number(struct?.classes_count ?? 0),
+          totalSubjects: Number(struct?.subjects_count ?? 0),
+          totalAssignments: Number(struct?.assignments_count ?? 0),
+        },
         timetable: timetableRes.rows,
         assessments: assessRes.rows,
         assignments: hwRes.rows,
@@ -393,48 +643,106 @@ export function createPortalsRouter(dbProvider: () => Promise<DbClient>) {
         [auth.schoolId, auth.userId]
       );
 
-      // Build safe allowed contact list based on role
+      // Build safe allowed contact list based on role responsibilities
       let contacts: Array<{ user_id: string; full_name: string; role_code: string; context: string }> = [];
       if (auth.roleCode === 'PARENT') {
         const resC = await db.query<{ user_id: string; full_name: string; role_code: string; context: string }>(
           `SELECT DISTINCT u.id AS user_id, u.full_name, r.code AS role_code, 'Child Subject Teacher' AS context
            FROM guardian_student_links gl
            JOIN students st ON st.id = gl.student_id
-           JOIN teacher_subject_assignments tsa ON tsa.section_id = st.section_id
-           JOIN teachers_staff ts ON ts.id = tsa.teacher_id
+           JOIN sections sec ON sec.id = st.section_id
+           JOIN teachers_staff ts ON ts.school_id = sec.school_id
+             AND (
+               sec.homeroom_teacher_id = ts.id
+               OR EXISTS (
+                 SELECT 1 FROM teacher_subject_assignments tsa
+                 WHERE tsa.section_id = sec.id AND tsa.teacher_id = ts.id
+               )
+             )
            JOIN users u ON u.id = ts.user_id
            JOIN roles r ON r.id = u.role_id
-           WHERE gl.guardian_user_id = $1
+           WHERE gl.guardian_user_id = $1 AND u.school_id = $2 AND u.account_status = 'ACTIVE'
            UNION
            SELECT u.id AS user_id, u.full_name, r.code AS role_code, r.name AS context
            FROM users u JOIN roles r ON r.id = u.role_id
-           WHERE u.school_id = $2 AND r.code IN ('REGISTRAR', 'DIRECTOR', 'FINANCE_OFFICER')`,
+           WHERE u.school_id = $2 AND u.account_status = 'ACTIVE'
+             AND r.code IN ('DIRECTOR', 'VICE_DIRECTOR', 'REGISTRAR', 'FINANCE_OFFICER', 'COUNSELOR', 'ATTENDANCE_OFFICER')`,
           [auth.userId, auth.schoolId]
+        );
+        contacts = resC.rows;
+      } else if (auth.roleCode === 'STUDENT') {
+        const stu = await resolveStudentProfile(db, auth.schoolId, auth.userId);
+        const resC = await db.query<{ user_id: string; full_name: string; role_code: string; context: string }>(
+          `SELECT DISTINCT u.id AS user_id, u.full_name, r.code AS role_code, 'Section Teacher' AS context
+           FROM sections sec
+           JOIN teachers_staff ts ON ts.school_id = sec.school_id
+             AND (
+               sec.homeroom_teacher_id = ts.id
+               OR EXISTS (
+                 SELECT 1 FROM teacher_subject_assignments tsa
+                 WHERE tsa.section_id = sec.id AND tsa.teacher_id = ts.id
+               )
+             )
+           JOIN users u ON u.id = ts.user_id
+           JOIN roles r ON r.id = u.role_id
+           WHERE sec.school_id = $1 AND sec.id = $2 AND u.account_status = 'ACTIVE'
+           UNION
+           SELECT u.id AS user_id, u.full_name, r.code AS role_code, r.name AS context
+           FROM users u JOIN roles r ON r.id = u.role_id
+           WHERE u.school_id = $1 AND u.id <> $3 AND u.account_status = 'ACTIVE'
+             AND r.code IN ('DIRECTOR', 'VICE_DIRECTOR', 'ACADEMIC_AFFAIRS', 'REGISTRAR', 'COUNSELOR', 'NURSE', 'DISCIPLINE_OFFICER', 'LIBRARIAN')`,
+          [auth.schoolId, stu?.section_id ?? '00000000-0000-0000-0000-000000000000', auth.userId]
         );
         contacts = resC.rows;
       } else if (auth.roleCode === 'TEACHER') {
         const tch = await resolveTeacherProfile(db, auth.schoolId, auth.userId);
+        const tchId = tch?.id ?? '00000000-0000-0000-0000-000000000000';
         const resC = await db.query<{ user_id: string; full_name: string; role_code: string; context: string }>(
           `SELECT DISTINCT u.id AS user_id, u.full_name, r.code AS role_code, 'Guardian of ' || st.full_name AS context
-           FROM teacher_subject_assignments tsa
-           JOIN students st ON st.section_id = tsa.section_id
+           FROM sections sec
+           LEFT JOIN teacher_subject_assignments tsa ON tsa.section_id = sec.id AND tsa.teacher_id = $1
+           JOIN students st ON st.section_id = sec.id
            JOIN guardian_student_links gl ON gl.student_id = st.id
            JOIN users u ON u.id = gl.guardian_user_id
            JOIN roles r ON r.id = u.role_id
-           WHERE tsa.teacher_id = $1
+           WHERE sec.school_id = $2 AND u.account_status = 'ACTIVE' AND (tsa.id IS NOT NULL OR sec.homeroom_teacher_id = $1)
+           UNION
+           SELECT DISTINCT u.id AS user_id, u.full_name, r.code AS role_code, 'Student (' || sec.name || ')' AS context
+           FROM sections sec
+           LEFT JOIN teacher_subject_assignments tsa ON tsa.section_id = sec.id AND tsa.teacher_id = $1
+           JOIN students st ON st.section_id = sec.id
+           JOIN users u ON u.id = st.user_id
+           JOIN roles r ON r.id = u.role_id
+           WHERE sec.school_id = $2 AND u.account_status = 'ACTIVE' AND (tsa.id IS NOT NULL OR sec.homeroom_teacher_id = $1)
            UNION
            SELECT u.id AS user_id, u.full_name, r.code AS role_code, r.name AS context
            FROM users u JOIN roles r ON r.id = u.role_id
-           WHERE u.school_id = $2 AND r.code IN ('DIRECTOR', 'VICE_DIRECTOR', 'REGISTRAR') AND u.id <> $3`,
-          [tch?.id ?? '00000000-0000-0000-0000-000000000000', auth.schoolId, auth.userId]
+           WHERE u.school_id = $2 AND u.id <> $3 AND u.account_status = 'ACTIVE'
+             AND r.code IN ('DIRECTOR', 'VICE_DIRECTOR', 'ACADEMIC_AFFAIRS', 'DEPARTMENT_HEAD', 'GRADE_HEAD', 'REGISTRAR', 'HR_MANAGER', 'COUNSELOR', 'DISCIPLINE_OFFICER', 'ATTENDANCE_OFFICER', 'EXAM_COORDINATOR', 'ICT_COORDINATOR', 'LIBRARIAN')`,
+          [tchId, auth.schoolId, auth.userId]
         );
         contacts = resC.rows;
-      } else {
+      } else if (auth.roleCode === 'DIRECTOR' || auth.roleCode === 'VICE_DIRECTOR') {
         const resC = await db.query<{ user_id: string; full_name: string; role_code: string; context: string }>(
           `SELECT u.id AS user_id, u.full_name, r.code AS role_code, r.name AS context
            FROM users u JOIN roles r ON r.id = u.role_id
-           WHERE u.school_id = $1 AND u.id <> $2 AND r.code IN ('DIRECTOR', 'REGISTRAR', 'TEACHER', 'FINANCE_OFFICER', 'PARENT')
-           LIMIT 50`,
+           WHERE u.school_id = $1 AND u.id <> $2 AND u.account_status = 'ACTIVE'
+             AND r.code <> 'AUDITOR'
+           ORDER BY r.code, u.full_name
+           LIMIT 100`,
+          [auth.schoolId, auth.userId]
+        );
+        contacts = resC.rows;
+      } else {
+        const allowedTargets = STUDENT_FACING_ROLES.has(auth.roleCode)
+          ? `r.code IN ('DIRECTOR', 'VICE_DIRECTOR', 'ACADEMIC_AFFAIRS', 'DEPARTMENT_HEAD', 'GRADE_HEAD', 'REGISTRAR', 'TEACHER', 'COUNSELOR', 'NURSE', 'DISCIPLINE_OFFICER', 'ATTENDANCE_OFFICER', 'EXAM_COORDINATOR', 'FINANCE_OFFICER', 'HR_MANAGER', 'PARENT', 'STUDENT')`
+          : `r.code IN ('DIRECTOR', 'VICE_DIRECTOR', 'ACADEMIC_AFFAIRS', 'DEPARTMENT_HEAD', 'REGISTRAR', 'HR_MANAGER', 'FINANCE_OFFICER', 'ICT_COORDINATOR', 'PROCUREMENT_OFFICER', 'FACILITY_SECURITY_OFFICER', 'SECURITY_OFFICER', 'SYSTEM_ADMIN', 'TEACHER')`;
+        const resC = await db.query<{ user_id: string; full_name: string; role_code: string; context: string }>(
+          `SELECT u.id AS user_id, u.full_name, r.code AS role_code, r.name AS context
+           FROM users u JOIN roles r ON r.id = u.role_id
+           WHERE u.school_id = $1 AND u.id <> $2 AND u.account_status = 'ACTIVE' AND ${allowedTargets}
+           ORDER BY r.code, u.full_name
+           LIMIT 80`,
           [auth.schoolId, auth.userId]
         );
         contacts = resC.rows;
@@ -450,35 +758,70 @@ export function createPortalsRouter(dbProvider: () => Promise<DbClient>) {
     try {
       const parsed = sendMessageSchema.safeParse(req.body);
       if (!parsed.success) {
-        res.status(400).json({ error: 'Invalid message payload' });
+        res.status(400).json({ error: 'Invalid message payload', code: 'VALIDATION_ERROR' });
         return;
       }
       const db = await dbProvider();
       const auth = req.auth!;
       const d = parsed.data;
+      const meta = getClientMeta(req);
 
-      if (d.relatedStudentId) {
-        const ok = await canAccessStudentRecord(db, auth, d.relatedStudentId, req, 'student-linked message');
-        if (!ok) {
-          res.status(403).json({ error: 'Not authorized to send messages regarding an unlinked student' });
-          return;
-        }
-      }
-
-      const recCheck = await db.query<{ id: string; role_code: string }>(
-        `SELECT u.id, r.code AS role_code FROM users u JOIN roles r ON r.id = u.role_id
+      const recCheck = await db.query<{ id: string; role_code: string; account_status: string }>(
+        `SELECT u.id, r.code AS role_code, u.account_status FROM users u JOIN roles r ON r.id = u.role_id
          WHERE u.id = $1 AND u.school_id = $2`,
         [d.recipientUserId, auth.schoolId]
       );
       const rec = recCheck.rows[0];
       if (!rec) {
-        res.status(404).json({ error: 'Recipient user not found in school' });
+        res.status(404).json({ error: 'Recipient user not found in school', code: 'NOT_FOUND' });
+        return;
+      }
+      if (rec.account_status !== 'ACTIVE') {
+        res.status(403).json({ error: 'Recipient account is inactive', code: 'ACCOUNT_INACTIVE' });
         return;
       }
 
-      // Parents may only message school staff/teachers, never arbitrary other parents or unrelated students
-      if (auth.roleCode === 'PARENT' && ['PARENT', 'STUDENT'].includes(rec.role_code)) {
-        res.status(403).json({ error: 'Parents may only message teachers or school administration' });
+      const boundary = await validateMessageBoundary(
+        db,
+        auth,
+        d.recipientUserId,
+        rec.role_code,
+        d.relatedStudentId ?? null,
+        req,
+        false
+      );
+      if (!boundary.ok) {
+        await appendAuditLog(db, {
+          schoolId: auth.schoolId,
+          actorId: auth.userId,
+          actorUsername: auth.username,
+          actorRole: auth.roleCode,
+          action: 'DIRECT_MESSAGE_DENIED',
+          resourceType: 'direct_messages',
+          outcome: 'DENIED',
+          classification: 'INTERNAL',
+          ipAddress: meta.ipAddress,
+          userAgent: meta.userAgent,
+          metadata: { reason: boundary.error, recipientUserId: d.recipientUserId, relatedStudentId: d.relatedStudentId ?? null },
+        });
+        await recordSecurityEvent(db, {
+          schoolId: auth.schoolId,
+          eventCode: 'MESSAGE_BOUNDARY_DENIED',
+          category: 'AUTHZ',
+          severity: 'MEDIUM',
+          detectionSource: 'MESSAGING_ABAC_GUARD',
+          actorUserId: auth.userId,
+          actorUsername: auth.username,
+          actorRole: auth.roleCode,
+          targetResource: `user:${d.recipientUserId}`,
+          sourceIp: meta.ipAddress,
+          httpMethod: req.method,
+          requestPath: req.originalUrl,
+          httpStatus: boundary.status,
+          userAgent: meta.userAgent,
+          summary: boundary.error,
+        });
+        res.status(boundary.status).json({ error: boundary.error, code: boundary.code });
         return;
       }
 
@@ -488,20 +831,21 @@ export function createPortalsRouter(dbProvider: () => Promise<DbClient>) {
          ) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
         [auth.schoolId, auth.userId, d.recipientUserId, d.relatedStudentId ?? null, d.subject, d.body]
       );
+      await appendAuditLog(db, {
+        schoolId: auth.schoolId,
+        actorId: auth.userId,
+        actorUsername: auth.username,
+        actorRole: auth.roleCode,
+        action: 'DIRECT_MESSAGE_SENT',
+        resourceType: 'direct_messages',
+        resourceId: ins.rows[0]!.id,
+        outcome: 'SUCCESS',
+        classification: 'INTERNAL',
+        ipAddress: meta.ipAddress,
+        userAgent: meta.userAgent,
+        metadata: { recipientUserId: d.recipientUserId, relatedStudentId: d.relatedStudentId ?? null },
+      });
       res.status(201).json({ ok: true, id: ins.rows[0]!.id });
-    } catch (err) {
-      next(err);
-    }
-  });
-
-  router.post('/messages/:id/read', requirePermission('messaging.use'), async (req, res, next) => {
-    try {
-      const db = await dbProvider();
-      await db.query(
-        `UPDATE direct_messages SET read_at = NOW() WHERE id = $1 AND recipient_user_id = $2`,
-        [req.params.id, req.auth!.userId]
-      );
-      res.json({ ok: true });
     } catch (err) {
       next(err);
     }
@@ -718,10 +1062,9 @@ export function createPortalsRouter(dbProvider: () => Promise<DbClient>) {
 
   /**
    * POST /portals/messages/reply
-   * Reply to an existing message thread. The reply inherits the parent's
-   * recipient/sender relationship and sets parent_message_id.
-   * Authorization: same messaging.use permission; sender must be one of the
-   * original thread participants.
+   * Reply to an existing message thread. Resolves the root thread, validates school,
+   * participant ownership, student/class/portal boundaries, and audits both allowed
+   * replies and denied access probes.
    */
   router.post('/messages/reply', requirePermission('messaging.use'), async (req, res, next) => {
     try {
@@ -731,42 +1074,97 @@ export function createPortalsRouter(dbProvider: () => Promise<DbClient>) {
       });
       const parsed = replySchema.safeParse(req.body);
       if (!parsed.success) {
-        res.status(400).json({ error: 'Provide parentMessageId (UUID) and body.' });
+        res.status(400).json({ error: 'Provide parentMessageId (UUID) and body.', code: 'VALIDATION_ERROR' });
         return;
       }
       const db = await dbProvider();
       const auth = req.auth!;
+      const meta = getClientMeta(req);
 
-      // Load the parent message — verify it belongs to this school and this user is a participant
-      const parentRes = await db.query<{
-        id: string;
-        school_id: string;
-        sender_user_id: string;
-        recipient_user_id: string;
-        related_student_id: string | null;
-        subject: string;
-      }>(
-        `SELECT id, school_id, sender_user_id, recipient_user_id, related_student_id, subject
-         FROM direct_messages WHERE id = $1 AND school_id = $2`,
-        [parsed.data.parentMessageId, auth.schoolId]
-      );
-      const parent = parentRes.rows[0];
-      if (!parent) {
-        res.status(404).json({ error: 'Parent message not found.' });
+      const resolved = await resolveThreadRoot(db, auth.schoolId, parsed.data.parentMessageId);
+      if (!resolved) {
+        res.status(404).json({ error: 'Parent message not found.', code: 'NOT_FOUND' });
         return;
       }
-      const isParticipant =
+      const { requested: parent, root } = resolved;
+
+      const isParticipantOnTarget =
         parent.sender_user_id === auth.userId || parent.recipient_user_id === auth.userId;
-      if (!isParticipant) {
-        res.status(403).json({ error: 'You are not a participant in this message thread.' });
+      const isParticipantOnRoot =
+        root.sender_user_id === auth.userId || root.recipient_user_id === auth.userId;
+
+      if (!isParticipantOnTarget || !isParticipantOnRoot) {
+        await appendAuditLog(db, {
+          schoolId: auth.schoolId,
+          actorId: auth.userId,
+          actorUsername: auth.username,
+          actorRole: auth.roleCode,
+          action: 'MESSAGE_REPLY_DENIED',
+          resourceType: 'direct_messages',
+          resourceId: root.id,
+          outcome: 'DENIED',
+          classification: 'INTERNAL',
+          ipAddress: meta.ipAddress,
+          userAgent: meta.userAgent,
+          metadata: { parentMessageId: parent.id, rootId: root.id, reason: 'Non-participant thread reply attempt' },
+        });
+        await recordSecurityEvent(db, {
+          schoolId: auth.schoolId,
+          eventCode: 'IDOR_MESSAGE_THREAD_PROBE',
+          category: 'AUTHZ',
+          severity: 'HIGH',
+          detectionSource: 'MESSAGING_THREAD_GUARD',
+          actorUserId: auth.userId,
+          actorUsername: auth.username,
+          actorRole: auth.roleCode,
+          targetResource: `direct_messages:${root.id}`,
+          sourceIp: meta.ipAddress,
+          httpMethod: req.method,
+          requestPath: req.originalUrl,
+          httpStatus: 403,
+          userAgent: meta.userAgent,
+          summary: `Non-participant ${auth.username} (${auth.roleCode}) attempted to reply to thread ${root.id}.`,
+        });
+        res.status(403).json({
+          error: 'You are not a participant in this conversation thread.',
+          code: 'THREAD_ACCESS_FORBIDDEN',
+        });
         return;
       }
 
-      // The reply's recipient is whichever side is not the sender
+      // The reply's recipient is whichever participant is not the sender
       const replyRecipientId =
         parent.sender_user_id === auth.userId
           ? parent.recipient_user_id
           : parent.sender_user_id;
+
+      const recRes = await db.query<{ id: string; role_code: string; account_status: string }>(
+        `SELECT u.id, r.code AS role_code, u.account_status
+         FROM users u JOIN roles r ON r.id = u.role_id
+         WHERE u.id = $1 AND u.school_id = $2`,
+        [replyRecipientId, auth.schoolId]
+      );
+      const rec = recRes.rows[0];
+      if (!rec || rec.account_status !== 'ACTIVE') {
+        res.status(404).json({ error: 'Conversation recipient is no longer active in this school.', code: 'NOT_FOUND' });
+        return;
+      }
+
+      const boundary = await validateMessageBoundary(
+        db,
+        auth,
+        replyRecipientId,
+        rec.role_code,
+        root.related_student_id ?? parent.related_student_id,
+        req,
+        true
+      );
+      if (!boundary.ok) {
+        res.status(boundary.status).json({ error: boundary.error, code: boundary.code });
+        return;
+      }
+
+      const normalizedSubject = root.subject.startsWith('Re: ') ? root.subject : `Re: ${root.subject}`;
 
       const ins = await db.query<{ id: string }>(
         `INSERT INTO direct_messages
@@ -777,11 +1175,26 @@ export function createPortalsRouter(dbProvider: () => Promise<DbClient>) {
           auth.schoolId,
           auth.userId,
           replyRecipientId,
-          parent.related_student_id,
-          `Re: ${parent.subject}`,
+          root.related_student_id ?? parent.related_student_id,
+          normalizedSubject,
           parsed.data.body,
-          parent.id,
+          root.id,
         ]
+      );
+
+      await db.query(
+        `WITH RECURSIVE thread_tree AS (
+           SELECT id, 0 AS depth FROM direct_messages WHERE id = $2 AND school_id = $1
+           UNION ALL
+           SELECT child.id, tt.depth + 1
+           FROM direct_messages child
+           JOIN thread_tree tt ON child.parent_message_id = tt.id
+           WHERE child.school_id = $1 AND tt.depth < 50
+         )
+         UPDATE direct_messages SET read_at = NOW()
+         WHERE id IN (SELECT id FROM thread_tree)
+           AND school_id = $1 AND recipient_user_id = $3 AND read_at IS NULL`,
+        [auth.schoolId, root.id, auth.userId]
       );
 
       await appendAuditLog(db, {
@@ -794,11 +1207,12 @@ export function createPortalsRouter(dbProvider: () => Promise<DbClient>) {
         resourceId: ins.rows[0]!.id,
         outcome: 'SUCCESS',
         classification: 'INTERNAL',
-        ipAddress: getClientMeta(req).ipAddress,
-        userAgent: getClientMeta(req).userAgent,
+        ipAddress: meta.ipAddress,
+        userAgent: meta.userAgent,
+        metadata: { rootId: root.id, replyRecipientId },
       });
 
-      res.status(201).json({ ok: true, id: ins.rows[0]!.id });
+      res.status(201).json({ ok: true, id: ins.rows[0]!.id, rootId: root.id });
     } catch (err) {
       next(err);
     }
@@ -806,70 +1220,136 @@ export function createPortalsRouter(dbProvider: () => Promise<DbClient>) {
 
   /**
    * GET /portals/messages/:id/thread
-   * Returns all messages in a thread (the root message + its replies),
-   * ordered oldest-first. Only accessible to participants of the thread.
+   * Returns all messages in a thread (the root message + nested replies),
+   * ordered oldest-first. Enforces school, participant, student/class boundaries
+   * and logs both authorized reads and denied IDOR probes.
    */
   router.get('/messages/:id/thread', requirePermission('messaging.use'), async (req, res, next) => {
     try {
       const db = await dbProvider();
       const auth = req.auth!;
-      const messageId = req.params.id;
-
-      // Find root message (walk up to parent if this is a reply)
-      const rootRes = await db.query<{ id: string; parent_message_id: string | null; sender_user_id: string; recipient_user_id: string }>(
-        `SELECT id, parent_message_id, sender_user_id, recipient_user_id
-         FROM direct_messages WHERE id = $1 AND school_id = $2`,
-        [messageId, auth.schoolId]
-      );
-      const msg = rootRes.rows[0];
-      if (!msg) {
-        res.status(404).json({ error: 'Message not found.' });
+      const meta = getClientMeta(req);
+      const messageId = String(req.params.id ?? '');
+      if (!z.string().uuid().safeParse(messageId).success) {
+        res.status(400).json({ error: 'Valid message ID required.', code: 'VALIDATION_ERROR' });
         return;
       }
 
-      // Resolve the root
-      let rootId = msg.parent_message_id ?? msg.id;
-      if (msg.parent_message_id) {
-        const rr = await db.query<{ id: string; sender_user_id: string; recipient_user_id: string }>(
-          `SELECT id, sender_user_id, recipient_user_id FROM direct_messages WHERE id = $1 AND school_id = $2`,
-          [msg.parent_message_id, auth.schoolId]
-        );
-        if (rr.rows[0]) rootId = rr.rows[0].id;
+      const resolved = await resolveThreadRoot(db, auth.schoolId, messageId);
+      if (!resolved) {
+        res.status(404).json({ error: 'Message not found.', code: 'NOT_FOUND' });
+        return;
+      }
+      const { requested: msg, root } = resolved;
+
+      const isParticipantOnRoot =
+        root.sender_user_id === auth.userId || root.recipient_user_id === auth.userId;
+      const isParticipantOnRequested =
+        msg.sender_user_id === auth.userId || msg.recipient_user_id === auth.userId;
+
+      if (!isParticipantOnRoot || !isParticipantOnRequested) {
+        await appendAuditLog(db, {
+          schoolId: auth.schoolId,
+          actorId: auth.userId,
+          actorUsername: auth.username,
+          actorRole: auth.roleCode,
+          action: 'MESSAGE_THREAD_ACCESS_DENIED',
+          resourceType: 'direct_messages',
+          resourceId: root.id,
+          outcome: 'DENIED',
+          classification: 'INTERNAL',
+          ipAddress: meta.ipAddress,
+          userAgent: meta.userAgent,
+          metadata: { requestedId: messageId, rootId: root.id, reason: 'Non-participant thread view attempt' },
+        });
+        await recordSecurityEvent(db, {
+          schoolId: auth.schoolId,
+          eventCode: 'IDOR_MESSAGE_THREAD_PROBE',
+          category: 'AUTHZ',
+          severity: 'HIGH',
+          detectionSource: 'MESSAGING_THREAD_GUARD',
+          actorUserId: auth.userId,
+          actorUsername: auth.username,
+          actorRole: auth.roleCode,
+          targetResource: `direct_messages:${root.id}`,
+          sourceIp: meta.ipAddress,
+          httpMethod: req.method,
+          requestPath: req.originalUrl,
+          httpStatus: 403,
+          userAgent: meta.userAgent,
+          summary: `Non-participant ${auth.username} (${auth.roleCode}) attempted to open message thread ${root.id}.`,
+        });
+        res.status(403).json({
+          error: 'You are not a participant in this conversation thread.',
+          code: 'THREAD_ACCESS_FORBIDDEN',
+        });
+        return;
       }
 
-      // Verify participant at root level
-      const rootPartRes = await db.query<{ sender_user_id: string; recipient_user_id: string }>(
-        `SELECT sender_user_id, recipient_user_id FROM direct_messages WHERE id = $1`,
-        [rootId]
-      );
-      const root = rootPartRes.rows[0];
-      if (!root || (root.sender_user_id !== auth.userId && root.recipient_user_id !== auth.userId)) {
-        res.status(403).json({ error: 'You are not a participant in this thread.' });
-        return;
+      const linkedStudentId = root.related_student_id ?? msg.related_student_id;
+      if (linkedStudentId) {
+        const studentAllowed = await canAccessStudentRecord(db, auth, linkedStudentId, req, 'message thread');
+        if (!studentAllowed) {
+          res.status(403).json({
+            error: 'Not authorized to access messages linked to this student record.',
+            code: 'STUDENT_SCOPE_FORBIDDEN',
+          });
+          return;
+        }
       }
 
       const threadRes = await db.query(
-        `SELECT dm.id, dm.subject, dm.body, dm.created_at, dm.read_at, dm.parent_message_id,
+        `WITH RECURSIVE thread_tree AS (
+           SELECT id, 0 AS depth FROM direct_messages WHERE id = $2 AND school_id = $1
+           UNION ALL
+           SELECT child.id, tt.depth + 1
+           FROM direct_messages child
+           JOIN thread_tree tt ON child.parent_message_id = tt.id
+           WHERE child.school_id = $1 AND tt.depth < 50
+         )
+         SELECT dm.id, dm.subject, dm.body, dm.created_at, dm.read_at, dm.parent_message_id,
                 su.id AS sender_id, su.full_name AS sender_name, sr.code AS sender_role
          FROM direct_messages dm
+         JOIN thread_tree tt ON tt.id = dm.id
          JOIN users su ON su.id = dm.sender_user_id
          JOIN roles sr ON sr.id = su.role_id
          WHERE dm.school_id = $1
-           AND (dm.id = $2 OR dm.parent_message_id = $2)
          ORDER BY dm.created_at ASC`,
-        [auth.schoolId, rootId]
+        [auth.schoolId, root.id]
       );
 
-      // Mark unread messages in thread as read
+      // Mark unread messages in thread tree addressed to current user as read
       await db.query(
-        `UPDATE direct_messages SET read_at = NOW()
-         WHERE school_id = $1 AND recipient_user_id = $2
-           AND read_at IS NULL
-           AND (id = $3 OR parent_message_id = $3)`,
-        [auth.schoolId, auth.userId, rootId]
+        `WITH RECURSIVE thread_tree AS (
+           SELECT id, 0 AS depth FROM direct_messages WHERE id = $2 AND school_id = $1
+           UNION ALL
+           SELECT child.id, tt.depth + 1
+           FROM direct_messages child
+           JOIN thread_tree tt ON child.parent_message_id = tt.id
+           WHERE child.school_id = $1 AND tt.depth < 50
+         )
+         UPDATE direct_messages SET read_at = NOW()
+         WHERE id IN (SELECT id FROM thread_tree)
+           AND school_id = $1 AND recipient_user_id = $3 AND read_at IS NULL`,
+        [auth.schoolId, root.id, auth.userId]
       );
 
-      res.json({ thread: threadRes.rows, rootId });
+      await appendAuditLog(db, {
+        schoolId: auth.schoolId,
+        actorId: auth.userId,
+        actorUsername: auth.username,
+        actorRole: auth.roleCode,
+        action: 'MESSAGE_THREAD_OPENED',
+        resourceType: 'direct_messages',
+        resourceId: root.id,
+        outcome: 'SUCCESS',
+        classification: 'INTERNAL',
+        ipAddress: meta.ipAddress,
+        userAgent: meta.userAgent,
+        metadata: { requestedId: messageId, messageCount: threadRes.rows.length },
+      });
+
+      res.json({ thread: threadRes.rows, rootId: root.id });
     } catch (err) {
       next(err);
     }
@@ -877,16 +1357,37 @@ export function createPortalsRouter(dbProvider: () => Promise<DbClient>) {
 
   /**
    * POST /portals/messages/:id/read
-   * Mark a single message as read.
+   * Mark a single message as read within school & participant scope.
    */
   router.post('/messages/:id/read', requirePermission('messaging.use'), async (req, res, next) => {
     try {
       const db = await dbProvider();
       const auth = req.auth!;
+      const messageId = String(req.params.id ?? '');
+      if (!z.string().uuid().safeParse(messageId).success) {
+        res.status(400).json({ error: 'Valid message ID required.', code: 'VALIDATION_ERROR' });
+        return;
+      }
+      const msgRes = await db.query<{ id: string; sender_user_id: string; recipient_user_id: string }>(
+        `SELECT id, sender_user_id, recipient_user_id FROM direct_messages WHERE id = $1 AND school_id = $2`,
+        [messageId, auth.schoolId]
+      );
+      const msg = msgRes.rows[0];
+      if (!msg) {
+        res.status(404).json({ error: 'Message not found.', code: 'NOT_FOUND' });
+        return;
+      }
+      if (msg.recipient_user_id !== auth.userId && msg.sender_user_id !== auth.userId) {
+        res.status(403).json({
+          error: 'You are not a participant in this conversation thread.',
+          code: 'THREAD_ACCESS_FORBIDDEN',
+        });
+        return;
+      }
       await db.query(
         `UPDATE direct_messages SET read_at = NOW()
          WHERE id = $1 AND school_id = $2 AND recipient_user_id = $3 AND read_at IS NULL`,
-        [req.params.id, auth.schoolId, auth.userId]
+        [messageId, auth.schoolId, auth.userId]
       );
       res.json({ ok: true });
     } catch (err) {

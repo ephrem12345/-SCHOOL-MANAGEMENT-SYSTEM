@@ -151,6 +151,7 @@ const EXTRA_ROLE_GRANTS: Record<string, string[]> = {
     'academics.report_cards.view',
     'academics.assignments.manage',
     'academics.early_warning.manage',
+    'messaging.use',
     'school_profile.view',
   ],
   HR_MANAGER: [
@@ -159,9 +160,10 @@ const EXTRA_ROLE_GRANTS: Record<string, string[]> = {
     'staff_leave.approve_authorized',
     'staff.leave.manage',
     'finance.payroll.manage',
+    'messaging.use',
     'school_profile.view',
   ],
-  LIBRARIAN: ['library.manage', 'library.borrow_view', 'school_profile.view'],
+  LIBRARIAN: ['library.manage', 'library.borrow_view', 'messaging.use', 'school_profile.view'],
   STUDENT: [
     'portal.student.view',
     'academics.timetable.view',
@@ -170,6 +172,7 @@ const EXTRA_ROLE_GRANTS: Record<string, string[]> = {
     'academics.report_cards.view',
     'finance.invoices.view_own',
     'library.borrow_view',
+    'messaging.use',
     'school_profile.view',
   ],
   PARENT: [

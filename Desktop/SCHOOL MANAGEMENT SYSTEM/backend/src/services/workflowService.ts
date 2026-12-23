@@ -11,6 +11,8 @@ export type WorkflowType =
   | 'CASHIER_TO_FINANCE'
   | 'FINANCE_TO_DIRECTOR'
   | 'DEPT_HEAD_TO_DIRECTOR'
+  | 'DIRECTOR_TO_DEPARTMENT'
+  | 'VICE_DIRECTOR_TO_TEACHER'
   | 'SYSADMIN_TO_SECURITY_OFFICER';
 
 const WORKFLOW_RULES: Record<
@@ -48,6 +50,14 @@ const WORKFLOW_RULES: Record<
   DEPT_HEAD_TO_DIRECTOR: {
     allowedSenders: ['DEPARTMENT_HEAD', 'ACADEMIC_AFFAIRS'],
     targetRole: 'DIRECTOR',
+  },
+  DIRECTOR_TO_DEPARTMENT: {
+    allowedSenders: ['DIRECTOR', 'VICE_DIRECTOR'],
+    targetRole: 'DEPARTMENT_HEAD',
+  },
+  VICE_DIRECTOR_TO_TEACHER: {
+    allowedSenders: ['DIRECTOR', 'VICE_DIRECTOR'],
+    targetRole: 'TEACHER',
   },
   SYSADMIN_TO_SECURITY_OFFICER: {
     allowedSenders: ['SYSTEM_ADMIN', 'ICT_COORDINATOR'],

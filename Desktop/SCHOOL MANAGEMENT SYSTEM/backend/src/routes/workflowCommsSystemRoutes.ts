@@ -6,8 +6,9 @@ import { z } from 'zod';
 import { type DbClient } from '../db/connection.js';
 import { createAuthMiddleware, getClientMeta } from '../middleware/authMiddleware.js';
 import { validatePasswordStrength, hashPassword } from '../security/passwordPolicy.js';
-import { canAccessStudentRecord, resolveStudentProfile } from '../security/portalAccess.js';
+import { canAccessStudentRecord, resolveStudentProfile, resolveTeacherProfile } from '../security/portalAccess.js';
 import { appendAuditLog } from '../services/auditService.js';
+import { recordSecurityEvent } from '../services/socDetectionEngine.js';
 import { FileValidationError, readSafeStoredFile, saveValidatedAttachment } from '../services/fileService.js';
 import { createInterPortalWorkflow, getWorkflowRule, type WorkflowType } from '../services/workflowService.js';
 
@@ -102,6 +103,8 @@ const workflowCreateSchema = z.object({
     'CASHIER_TO_FINANCE',
     'FINANCE_TO_DIRECTOR',
     'DEPT_HEAD_TO_DIRECTOR',
+    'DIRECTOR_TO_DEPARTMENT',
+    'VICE_DIRECTOR_TO_TEACHER',
     'SYSADMIN_TO_SECURITY_OFFICER',
   ]),
   recipientUserId: z.string().uuid().optional().nullable(),
@@ -312,6 +315,59 @@ export function createWorkflowCommsSystemRouter(dbProvider: () => Promise<DbClie
     try {
       const db = await dbProvider();
       const auth = req.auth!;
+      const params: unknown[] = [auth.schoolId, auth.userId];
+      let scopeClause = '';
+
+      if (auth.roleCode === 'DIRECTOR') {
+        scopeClause = `(ipw.workflow_type <> 'SYSADMIN_TO_SECURITY_OFFICER' OR ipw.sender_user_id = $2 OR ipw.recipient_user_id = $2)`;
+      } else if (auth.roleCode === 'VICE_DIRECTOR') {
+        scopeClause = `(
+          ipw.sender_user_id = $2
+          OR ipw.recipient_user_id = $2
+          OR (ipw.recipient_user_id IS NULL AND ipw.recipient_role = 'VICE_DIRECTOR')
+          OR ipw.workflow_type IN (
+            'TEACHER_TO_ACADEMIC_AFFAIRS',
+            'REGISTRAR_TO_ACADEMIC_AFFAIRS',
+            'TEACHER_TO_PARENT',
+            'PARENT_TO_TEACHER',
+            'STUDENT_TO_TEACHER',
+            'DEPT_HEAD_TO_DIRECTOR',
+            'DIRECTOR_TO_DEPARTMENT',
+            'VICE_DIRECTOR_TO_TEACHER'
+          )
+        )`;
+      } else if (auth.roleCode === 'TEACHER') {
+        const tch = await resolveTeacherProfile(db, auth.schoolId, auth.userId);
+        params.push(tch?.id ?? '00000000-0000-0000-0000-000000000000');
+        scopeClause = `(
+          ipw.sender_user_id = $2
+          OR ipw.recipient_user_id = $2
+          OR (
+            ipw.recipient_user_id IS NULL
+            AND ipw.recipient_role = 'TEACHER'
+            AND (
+              ipw.related_student_id IS NULL
+              OR EXISTS (
+                SELECT 1
+                FROM students s
+                JOIN sections sec ON sec.id = s.section_id
+                LEFT JOIN teacher_subject_assignments tsa ON tsa.section_id = sec.id AND tsa.teacher_id = $3
+                WHERE s.id = ipw.related_student_id
+                  AND s.school_id = $1
+                  AND (tsa.id IS NOT NULL OR sec.homeroom_teacher_id = $3)
+              )
+            )
+          )
+        )`;
+      } else {
+        params.push(auth.roleCode);
+        scopeClause = `(
+          ipw.sender_user_id = $2
+          OR ipw.recipient_user_id = $2
+          OR (ipw.recipient_user_id IS NULL AND ipw.recipient_role = $3)
+        )`;
+      }
+
       const rows = await db.query(
         `SELECT ipw.*, su.full_name AS sender_name, ru.full_name AS reviewer_name, st.full_name AS student_name
          FROM inter_portal_workflows ipw
@@ -319,13 +375,9 @@ export function createWorkflowCommsSystemRouter(dbProvider: () => Promise<DbClie
          LEFT JOIN users ru ON ru.id = ipw.reviewed_by
          LEFT JOIN students st ON st.id = ipw.related_student_id
          WHERE ipw.school_id = $1
-           AND (
-             ipw.sender_user_id = $2
-             OR ipw.recipient_user_id = $2
-             OR (ipw.recipient_user_id IS NULL AND ipw.recipient_role = $3)
-           )
+           AND ${scopeClause}
          ORDER BY ipw.created_at DESC LIMIT 60`,
-        [auth.schoolId, auth.userId, auth.roleCode]
+        params
       );
       res.json({ workflows: rows.rows });
     } catch (err) {
@@ -360,7 +412,10 @@ export function createWorkflowCommsSystemRouter(dbProvider: () => Promise<DbClie
       if (relatedStudentId) {
         const ok = await canAccessStudentRecord(db, auth, relatedStudentId, req, 'inter-portal workflow');
         if (!ok) {
-          res.status(403).json({ error: 'Object-level ABAC denied workflow for unlinked student' });
+          res.status(403).json({
+            error: 'Object-level ABAC denied workflow for unlinked student',
+            code: 'STUDENT_SCOPE_FORBIDDEN',
+          });
           return;
         }
       }
@@ -399,47 +454,135 @@ export function createWorkflowCommsSystemRouter(dbProvider: () => Promise<DbClie
         return;
       }
       const db = await dbProvider();
+      const auth = req.auth!;
+      const meta = getClientMeta(req);
       const wfRes = await db.query<{
         id: string;
+        workflow_type: string;
         sender_user_id: string;
         recipient_role: string;
         recipient_user_id: string | null;
-      }>(`SELECT * FROM inter_portal_workflows WHERE id = $1 AND school_id = $2`, [req.params.id, req.auth!.schoolId]);
+        related_student_id: string | null;
+      }>(`SELECT id, workflow_type, sender_user_id, recipient_role, recipient_user_id, related_student_id FROM inter_portal_workflows WHERE id = $1 AND school_id = $2`, [req.params.id, auth.schoolId]);
       const wf = wfRes.rows[0];
       if (!wf) {
-        res.status(404).json({ error: 'Workflow record not found' });
+        res.status(404).json({ error: 'Workflow record not found', code: 'NOT_FOUND' });
         return;
       }
-      if (wf.sender_user_id === req.auth!.userId) {
-        res.status(403).json({ error: 'Separation of duties prohibits deciding your own workflow submission' });
+      if (wf.sender_user_id === auth.userId) {
+        await appendAuditLog(db, {
+          schoolId: auth.schoolId,
+          actorId: auth.userId,
+          actorUsername: auth.username,
+          actorRole: auth.roleCode,
+          action: 'WORKFLOW_DECISION_DENIED',
+          resourceType: 'inter_portal_workflows',
+          resourceId: wf.id,
+          outcome: 'DENIED',
+          classification: 'INTERNAL',
+          ipAddress: meta.ipAddress,
+          userAgent: meta.userAgent,
+          metadata: { reason: 'Separation of duties violation' },
+        });
+        res.status(403).json({
+          error: 'Separation of duties prohibits deciding your own workflow submission',
+          code: 'WORKFLOW_SOD_FORBIDDEN',
+        });
         return;
       }
-      if (wf.recipient_user_id && wf.recipient_user_id !== req.auth!.userId) {
-        res.status(403).json({ error: 'Workflow is addressed to another specific recipient' });
+      const isExecutiveReportOversight =
+        (auth.roleCode === 'DIRECTOR' && wf.workflow_type !== 'SYSADMIN_TO_SECURITY_OFFICER') ||
+        (auth.roleCode === 'VICE_DIRECTOR' &&
+          ['TEACHER_TO_ACADEMIC_AFFAIRS', 'REGISTRAR_TO_ACADEMIC_AFFAIRS', 'VICE_DIRECTOR_TO_TEACHER'].includes(wf.workflow_type));
+
+      if (wf.recipient_user_id && wf.recipient_user_id !== auth.userId && !(auth.roleCode === 'DIRECTOR' && wf.recipient_role === 'DIRECTOR')) {
+        await appendAuditLog(db, {
+          schoolId: auth.schoolId,
+          actorId: auth.userId,
+          actorUsername: auth.username,
+          actorRole: auth.roleCode,
+          action: 'WORKFLOW_DECISION_DENIED',
+          resourceType: 'inter_portal_workflows',
+          resourceId: wf.id,
+          outcome: 'DENIED',
+          classification: 'INTERNAL',
+          ipAddress: meta.ipAddress,
+          userAgent: meta.userAgent,
+          metadata: { reason: 'Workflow addressed to specific recipient', recipientUserId: wf.recipient_user_id },
+        });
+        await recordSecurityEvent(db, {
+          schoolId: auth.schoolId,
+          eventCode: 'IDOR_WORKFLOW_DECISION_PROBE',
+          category: 'AUTHZ',
+          severity: 'MEDIUM',
+          detectionSource: 'WORKFLOW_POLICY_GUARD',
+          actorUserId: auth.userId,
+          actorUsername: auth.username,
+          actorRole: auth.roleCode,
+          targetResource: `inter_portal_workflows:${wf.id}`,
+          sourceIp: meta.ipAddress,
+          httpMethod: req.method,
+          requestPath: req.originalUrl,
+          httpStatus: 403,
+          userAgent: meta.userAgent,
+          summary: `${auth.username} attempted to respond to a workflow addressed to another recipient.`,
+        });
+        res.status(403).json({
+          error: 'Workflow is addressed to another specific recipient',
+          code: 'WORKFLOW_RECIPIENT_FORBIDDEN',
+        });
         return;
       }
-      if (!wf.recipient_user_id && wf.recipient_role !== req.auth!.roleCode) {
-        res.status(403).json({ error: `Workflow target portal is ${wf.recipient_role}, not ${req.auth!.roleCode}` });
+      if (!wf.recipient_user_id && wf.recipient_role !== auth.roleCode && !isExecutiveReportOversight) {
+        await appendAuditLog(db, {
+          schoolId: auth.schoolId,
+          actorId: auth.userId,
+          actorUsername: auth.username,
+          actorRole: auth.roleCode,
+          action: 'WORKFLOW_DECISION_DENIED',
+          resourceType: 'inter_portal_workflows',
+          resourceId: wf.id,
+          outcome: 'DENIED',
+          classification: 'INTERNAL',
+          ipAddress: meta.ipAddress,
+          userAgent: meta.userAgent,
+          metadata: { reason: `Target portal ${wf.recipient_role} != ${auth.roleCode}` },
+        });
+        res.status(403).json({
+          error: `Workflow target portal is ${wf.recipient_role}, not ${auth.roleCode}`,
+          code: 'WORKFLOW_RECIPIENT_FORBIDDEN',
+        });
         return;
+      }
+      if (wf.related_student_id) {
+        const studentOk = await canAccessStudentRecord(db, auth, wf.related_student_id, req, 'workflow decision');
+        if (!studentOk) {
+          res.status(403).json({
+            error: 'Not authorized to respond to a workflow for an unassigned student.',
+            code: 'CLASS_SCOPE_FORBIDDEN',
+          });
+          return;
+        }
       }
 
       const updated = await db.query(
         `UPDATE inter_portal_workflows
          SET status = $1, reviewed_by = $2, review_note = $3, reviewed_at = NOW()
          WHERE id = $4 RETURNING *`,
-        [parsed.data.status, req.auth!.userId, parsed.data.reviewNote, wf.id]
+        [parsed.data.status, auth.userId, parsed.data.reviewNote, wf.id]
       );
       await appendAuditLog(db, {
-        schoolId: req.auth!.schoolId,
-        actorId: req.auth!.userId,
-        actorUsername: req.auth!.username,
-        actorRole: req.auth!.roleCode,
+        schoolId: auth.schoolId,
+        actorId: auth.userId,
+        actorUsername: auth.username,
+        actorRole: auth.roleCode,
         action: `WORKFLOW_${parsed.data.status}`,
         resourceType: 'inter_portal_workflows',
         resourceId: wf.id,
         outcome: 'SUCCESS',
-        ipAddress: getClientMeta(req).ipAddress,
-        userAgent: getClientMeta(req).userAgent,
+        ipAddress: meta.ipAddress,
+        userAgent: meta.userAgent,
+        metadata: { status: parsed.data.status },
       });
 
       res.json({ workflow: updated.rows[0] });

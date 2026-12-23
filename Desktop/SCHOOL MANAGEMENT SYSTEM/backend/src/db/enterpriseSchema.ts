@@ -159,6 +159,8 @@ export async function runEnterpriseMigrations(db: DbClient): Promise<void> {
         'CASHIER_TO_FINANCE',
         'FINANCE_TO_DIRECTOR',
         'DEPT_HEAD_TO_DIRECTOR',
+        'DIRECTOR_TO_DEPARTMENT',
+        'VICE_DIRECTOR_TO_TEACHER',
         'SYSADMIN_TO_SECURITY_OFFICER'
       )),
       sender_user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -696,6 +698,26 @@ export async function runEnterpriseMigrations(db: DbClient): Promise<void> {
     CREATE INDEX IF NOT EXISTS idx_discipline_student ON discipline_incidents(school_id, student_id, incident_date DESC);
     CREATE INDEX IF NOT EXISTS idx_visitor_open ON facility_visitor_logs(school_id, checked_out_at, checked_in_at DESC);
     CREATE INDEX IF NOT EXISTS idx_ict_tickets_status ON ict_tickets(school_id, status, priority);
+  `);
+
+  await db.exec(`
+    ALTER TABLE inter_portal_workflows
+      DROP CONSTRAINT IF EXISTS inter_portal_workflows_workflow_type_check;
+    ALTER TABLE inter_portal_workflows
+      ADD CONSTRAINT inter_portal_workflows_workflow_type_check
+      CHECK (workflow_type IN (
+        'TEACHER_TO_ACADEMIC_AFFAIRS',
+        'TEACHER_TO_PARENT',
+        'PARENT_TO_TEACHER',
+        'STUDENT_TO_TEACHER',
+        'REGISTRAR_TO_ACADEMIC_AFFAIRS',
+        'CASHIER_TO_FINANCE',
+        'FINANCE_TO_DIRECTOR',
+        'DEPT_HEAD_TO_DIRECTOR',
+        'DIRECTOR_TO_DEPARTMENT',
+        'VICE_DIRECTOR_TO_TEACHER',
+        'SYSADMIN_TO_SECURITY_OFFICER'
+      ));
   `);
 
   await db.query(
